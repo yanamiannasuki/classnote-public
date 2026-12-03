@@ -1,0 +1,1521 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""classnote Web UI —— 本地浏览 + 处理入口。
+
+设计原则
+--------
+* **运行时零第三方依赖**：只用 Python 标准库，与项目第二环的取向一致。
+  （开发/构建侧不算：`build_ppt.py` 要 python-pptx + Pillow，
+   `make_icon.py` 要 Pillow，测试要 pytest —— 见 requirements-dev.txt）
+* **本地 only**：只监听 127.0.0.1 / localhost；写接口要本地令牌。
+  不是公网服务，也不打算是。
+* **单文件前端**：index.html 自带 CSS/JS，无构建步骤。
+
+★ 它会写文件（早期版本这里写的是"只读"，已经过时）
+--------------------------------------------------
+它**不是**只读的。用户明确点「处理新录音」/「上传」/「新建课程」时，会：
+
+    .cache/uploads/          上传的音频副本
+    .cache/audio/webui/      归一化后的派生音频（每个任务一个子目录）
+    .cache/webui/            任务状态 jobs-state.json
+    data/<课程>/notes/       生成的笔记（流水线产物）
+    transcripts/<课程>/      转写稿
+    audio/<课程>/            从收件箱归档的原始录音
+    logs/webui-*.log         每个任务的日志
+    prompts/courses/<id>.md  新建课程时复制的提示词模板
+    courses.yaml             新建课程时追加一条（原子写 + 失败回滚）
+
+    「浏览」路径（GET 接口）确实只读，不会改任何东西。
+
+用法
+----
+    python server.py                # 自动识别项目根，默认 127.0.0.1:8765
+    python server.py --port 9000
+    python server.py --root D:\\path\\to\\classnote --open
+
+接口
+----
+    GET  /                             前端页面（注入本次运行生成的令牌）
+    GET  /api/courses                  课程与笔记清单
+    GET  /api/note?course=&file=       单篇笔记（YAML 头 + 正文）
+    GET  /api/jobs                     最近任务
+    GET  /api/jobs/<id>                单个任务状态
+    POST /api/process                  提交处理任务（要令牌）
+    POST /api/upload                   上传音频（要令牌）
+    POST /api/courses                  新建课程（要令牌）
+    POST /api/jobs/<id>/cancel         取消任务（要令牌）
+
+    写接口都要求 `X-Classnote-Token` 头 + `Host`/`Origin` 校验；
+    JSON 接口还要求 `Content-Type: application/json`。
+"""
+import argparse
+import io
+import json
+import os
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+# 默认项目根：本文件放在 <项目>/webui/ 下时，上一级就是项目根。
+# ★ 光靠这一条不够：当前布局是 webui 与 classnote **平级**，上一级是工作区。
+#   所以真正用的时候走 _detect_default_root()，按候选列表依次判断。
+DEFAULT_ROOT = os.path.dirname(HERE)
+
+
+def _looks_like_project_root(path):
+    """判断一个目录是不是 classnote 项目根。
+
+    ★ 为什么不能只看 `data/`：
+      · **全新 clone 的公开仓库里没有 `data/`** —— 那是个人数据，被排除在外；
+      · 第一次运行之前，`data/` 本来也不存在。
+      旧逻辑只要 `data/` 不存在就返回 None，导致"刚 clone 下来裸跑 server.py
+      直接报找不到项目根"，只能靠 `--root` 手动指定。
+
+      所以判据改为「核心代码/配置是否齐全」为主，`data/` 只作为兜底加分项。
+    """
+    if not os.path.isdir(path):
+        return False
+    markers = (
+        os.path.join("src", "summarize.py"),        # 核心流水线
+        os.path.join("src", "transcribe.py"),
+        "courses.example.yaml",                     # 配置模板
+        os.path.join("prompts", "base.md"),         # 提示词
+    )
+    if any(os.path.isfile(os.path.join(path, marker)) for marker in markers):
+        return True
+    # 兜底：老布局里可能只有 data/ 也已经算项目根
+    return os.path.isdir(os.path.join(path, "data"))
+
+
+def _detect_default_root():
+    """在几种常见布局里找 classnote 项目根。
+
+    支持的布局：
+        <项目>/webui/server.py             → 上一级
+        <工作区>/classnote-webui/server.py → 兄弟目录 classnote/（本项目采用）
+        <仓库>/classnote-webui/server.py   → 兄弟目录 classnote/（整合仓库）
+    找不到就返回 None，由调用方报错并要求显式传 --root ——
+    绝不硬编码个人路径。
+    """
+    candidates = [
+        os.path.dirname(HERE),                      # 集成到项目里：<项目>/webui/
+        os.path.join(os.path.dirname(HERE), "classnote"),   # 兄弟目录
+        os.path.join(os.path.dirname(HERE), "webui"),       # 反向：webui 在项目里
+    ]
+    seen = set()
+    for path in candidates:
+        path = os.path.abspath(path)
+        if path in seen:
+            continue
+        seen.add(path)
+        if _looks_like_project_root(path):
+            return path
+    return None
+
+# ---- 安全相关的上限（见「本地 HTTP 服务的信任边界」）----
+# JSON 请求体上限。接口只收几个短字段，64 KB 已经非常宽松。
+MAX_JSON_BYTES = 64 * 1024
+# 单个上传文件上限。两小时的 m4a 大约 100–200 MB，512 MB 留足余量。
+MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+# 上传流式写盘的分块大小：既不会把整个文件读进内存，也不会碎成太多小写。
+UPLOAD_CHUNK = 256 * 1024
+
+# 允许上传的音频扩展名
+AUDIO_UPLOAD_EXTS = (".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg",
+                     ".opus", ".mp4", ".amr")
+
+# Windows 保留设备名：即使带扩展名也不能当文件名用（"aux.m4a" 会被系统劫持）
+WINDOWS_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + ["COM%d" % i for i in range(1, 10)]
+    + ["LPT%d" % i for i in range(1, 10)]
+)
+
+# 页面里注入 token 的占位符，由 _serve_index() 替换成真实值
+TOKEN_PLACEHOLDER = "__CLASSNOTE_TOKEN__"
+
+# 只允许绑定这两个本机地址。
+# ★ 为什么在**代码里**硬限制，而不是只在 README 写"不建议"：
+#   页面里会注入本地 token。若允许 `--host 0.0.0.0` 或局域网 IP，
+#   同网段的任何机器都能打开页面、拿到 token，再调用写接口 ——
+#   token 机制就完全白费了。要远程访问必须重新设计鉴权，本轮不做。
+LOOPBACK_ONLY_HOSTS = ("127.0.0.1", "localhost")
+
+_JOBS_MOD = None
+
+
+def _jobs():
+    """惰性导入后台任务模块 jobs.py（缺这个文件时给出明确提示）。"""
+    global _JOBS_MOD
+    if _JOBS_MOD is not None:
+        return _JOBS_MOD
+    try:
+        import jobs as _j                       # noqa: PLC0415
+    except Exception as exc:                    # noqa: BLE001
+        raise RuntimeError("后台任务模块 jobs.py 不可用：%s" % exc)
+    _JOBS_MOD = _j
+    return _JOBS_MOD
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+}
+
+
+# --------------------------------------------------------------------------
+# 数据读取
+# --------------------------------------------------------------------------
+
+def read_frontmatter(text):
+    """拆出 YAML 头（只处理本项目用到的 `键: 值` 和 `- 项` 形式）。
+
+    返回 (meta: dict, body: str)。
+    """
+    meta = {}
+    body = text
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            head = text[3:end]
+            body = text[end + 4:]
+            body = body.lstrip("\n")
+            key = None
+            for raw in head.splitlines():
+                line = raw.rstrip()
+                if not line.strip():
+                    continue
+                if line.lstrip().startswith("- ") and key:
+                    meta.setdefault(key, [])
+                    if isinstance(meta[key], list):
+                        meta[key].append(line.lstrip()[2:].strip().strip('"'))
+                    continue
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"')
+                    key = k
+                    meta[k] = v
+            # 把解析成列表的占位归一
+            for k, v in list(meta.items()):
+                if isinstance(v, list):
+                    meta[k] = [x for x in v if x]
+    return meta, body
+
+
+def note_title(body, filename):
+    """优先用一级标题，否则退回文件名。"""
+    for line in body.splitlines():
+        line = line.strip()
+        if line.startswith("# "):
+            return line[2:].strip()
+    return os.path.splitext(filename)[0]
+
+
+# 中文数字 → 阿拉伯数字（够用到二十）
+_CN_NUM = {
+    "一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+}
+
+
+def _cn_to_int(s):
+    """把「一」「十二」「二十」这类转成整数；认不出返回 None。"""
+    s = s.strip()
+    if not s:
+        return None
+    if s.isdigit():
+        return int(s)
+    if s == "十":
+        return 10
+    if s in _CN_NUM:
+        return _CN_NUM[s]
+    if s.startswith("十") and len(s) == 2 and s[1] in _CN_NUM:
+        return 10 + _CN_NUM[s[1]]
+    if len(s) == 2 and s[0] in _CN_NUM and s[1] == "十":
+        return _CN_NUM[s[0]] * 10
+    if len(s) == 3 and s[0] in _CN_NUM and s[1] == "十" and s[2] in _CN_NUM:
+        return _CN_NUM[s[0]] * 10 + _CN_NUM[s[2]]
+    return None
+
+
+def lecture_number(meta, filename):
+    """从 讲次 字段或文件名里取出讲次序号；非讲次类返回 None。
+
+    认得的写法：讲次="第一次" / "第三讲"；文件名里的「第N次」「第N讲」「第3讲」。
+    """
+    cn = r"[0-9]+|[一二三四五六七八九十]{1,3}"
+
+    # 1) 讲次字段优先（最可靠）
+    src = (meta.get("讲次") or "").strip()
+    if src:
+        m = re.search(r"第\s*(" + cn + r")\s*[次讲課课]", src)
+        if m:
+            n = _cn_to_int(m.group(1))
+            if n:
+                return n
+        m = re.search(r"^(" + cn + r")$", src)
+        if m:
+            n = _cn_to_int(m.group(1))
+            if n:
+                return n
+
+    # 2) 文件名里找「第N次 / 第N讲」
+    m = re.search(r"第\s*(" + cn + r")\s*[次讲課课]", filename)
+    if m:
+        n = _cn_to_int(m.group(1))
+        if n:
+            return n
+
+    # 3) 文件名里找裸数字（如 第3讲 / 示例课5_norm）
+    m = re.search(r"(?<![\d])(\d{1,2})(?=[_\-\s.]|$)", filename)
+    if m:
+        n = int(m.group(1))
+        if 1 <= n <= 40:
+            return n
+
+    return None
+
+
+# 同讲次内排序：课堂笔记在前，汇报分析居中，汇总结论在后
+_KIND_ORDER = {"课堂笔记": 0, "小组汇报分析": 1, "考试重点汇总": 2}
+
+
+def sort_key(note):
+    n = lecture_number(note.get("meta") or {}, note["file"])
+    kind = _KIND_ORDER.get(note.get("kind") or "", 3)
+    return (0 if n else 1, n or 0, kind, note["file"])
+
+
+def strip_leading_h1(body, title):
+    """正文里的第一个 H1 已经拿去做页面标题了，去掉以免重复。"""
+    lines = body.splitlines()
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            continue
+        if line.strip() == "# " + title:
+            return "\n".join(lines[idx + 1:]).lstrip("\n")
+        break
+    return body
+
+
+def load_course_index(root):
+    """读 courses.yaml，建立 data_dir(中文目录名) → {id, name} 的映射。"""
+    index = {}
+    yaml_path = os.path.join(root, "courses.yaml")
+    if not os.path.isfile(yaml_path):
+        return index
+    try:
+        sys.path.insert(0, os.path.join(root, "src"))
+        import summarize as _s          # noqa: PLC0415
+        _defaults, courses = _s.parse_courses_yaml(yaml_path)
+        for c in courses:
+            cid = c.get("id")
+            if not cid:
+                continue
+            ddir = c.get("data_dir") or cid
+            index[ddir] = {"id": cid, "name": c.get("name") or ddir}
+    except Exception:                    # noqa: BLE001
+        return index
+    return index
+
+
+def list_courses(root):
+    """扫描 data/<课程>/notes/*.md。"""
+    data_dir = os.path.join(root, "data")
+    courses = []
+    if not os.path.isdir(data_dir):
+        return courses
+    index = load_course_index(root)
+
+    for name in sorted(os.listdir(data_dir)):
+        cdir = os.path.join(data_dir, name)
+        notes_dir = os.path.join(cdir, "notes")
+        if not os.path.isdir(notes_dir):
+            continue
+        notes = []
+        for fn in sorted(os.listdir(notes_dir)):
+            if not fn.endswith(".md"):
+                continue
+            path = os.path.join(notes_dir, fn)
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            try:
+                with io.open(path, encoding="utf-8") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            meta, body = read_frontmatter(text)
+            notes.append({
+                "file": fn,
+                "title": note_title(body, fn),
+                "lecture": meta.get("讲次") or "",
+                "lectureNo": lecture_number(meta, fn),
+                "kind": meta.get("类型") or "课堂笔记",
+                "audioLen": meta.get("音频时长") or "",
+                "transcribeTime": meta.get("转写耗时") or "",
+                "bytes": stat.st_size,
+                "mtime": int(stat.st_mtime),
+                "meta": meta,
+            })
+        if notes:
+            notes.sort(key=sort_key)
+            info = index.get(name, {})
+            courses.append({
+                "name": name,
+                "id": info.get("id", ""),
+                "notes": notes,
+            })
+    return courses
+
+
+# =====================================================================
+# courses.yaml 的写入：全量校验 → 原子写 → 有限回滚
+# =====================================================================
+
+# 串行化配置写入：ThreadingHTTPServer 是多线程的，两个请求同时改配置会损坏文件
+_COURSES_WRITE_LOCK = threading.Lock()
+
+
+def validate_data_dir(value):
+    """校验并规范化数据目录名。
+
+    ★ 比"不能含路径分隔符"严格得多。这里额外拒绝：
+      `.` / `..`（会跳出项目目录）、控制字符、Windows 保留设备名
+      （`aux`、`con` 之类的目录名在 Windows 上会出各种怪问题）、
+      末尾的点和空格（Windows 会静默去掉，导致路径和预期不一致）。
+    """
+    v = (value or "").strip()
+    if not v:
+        raise ValueError("数据目录名不能为空")
+    if len(v) > 40:
+        raise ValueError("数据目录名最多 40 个字符")
+    if v in (".", ".."):
+        raise ValueError("数据目录名不能是 . 或 ..")
+    if any(ord(c) < 32 or ord(c) == 127 for c in v):
+        raise ValueError("数据目录名不能含控制字符")
+    if re.search(r'[\\/:*?"<>|]', v):
+        raise ValueError("数据目录名不能含路径分隔符或 Windows 非法字符")
+    if v.endswith(".") or v.endswith(" "):
+        raise ValueError("数据目录名不能以点或空格结尾")
+    if v.split(".")[0].upper() in WINDOWS_RESERVED_NAMES:
+        raise ValueError("数据目录名不能是 Windows 保留名：%s" % v)
+    return v
+
+
+def yaml_scalar(value):
+    """把字符串安全地写成单行 YAML 标量。
+
+    ★ 为什么不能直接拼：项目用的是自己的极简解析器
+      （`summarize._parse_value`）：带引号的值取到闭合引号为止、**不做转义**；
+      裸值会在「空白 + #」处被当成行尾注释切掉。
+      所以这里只输出**能保证 round-trip** 的形式：
+        · 普通值 → 裸写
+        · 含特殊字符 → 加引号（单双引号只能出现一种）
+        · 含控制字符 / 同时含两种引号 → 直接拒绝，绝不写出会损坏的配置
+    """
+    v = str(value)
+    if any(ord(c) < 32 or ord(c) == 127 for c in v):
+        raise ValueError("取值不能含换行或控制字符")
+    if '"' in v and "'" in v:
+        raise ValueError("取值不能同时包含单引号和双引号（无法安全写入 YAML）")
+
+    needs_quote = (
+        v == ""
+        or v != v.strip()
+        or v.endswith(":")
+        or ": " in v
+        or " #" in v
+        or "#" in v
+        or v.startswith(tuple("[]{}&*!|>%@`\"'-,?:"))
+        or v.lower() in ("null", "~", "true", "false", "yes", "no", "on", "off")
+        or re.match(r"^-?\d+(\.\d+)?$", v)
+    )
+    if not needs_quote:
+        return v
+    if '"' not in v:
+        return '"' + v + '"'
+    return "'" + v + "'"
+
+
+def atomic_write_text(path, text, retries=None, delay=None):
+    """先写临时文件、fsync，再 `os.replace`。**瞬时失败会退避重试**。
+
+    中途崩溃只会留下一个临时文件，**不会留下半个配置文件** ——
+    这一点对本项目很关键：courses.yaml 损坏等于所有课程都读不出来。
+
+    ★ 为什么要重试：Windows 上 `os.replace` 也可能瞬时失败 ——
+      杀毒软件正在扫描刚写出的临时文件、索引器持有目标文件句柄，
+      都会抛 WinError 32 / 5，通常几十毫秒就释放。
+      不重试的话，一次偶发占用就会让"新建课程"整体失败，用户完全无法理解。
+    """
+    tries = ATOMIC_WRITE_RETRIES if retries is None else retries
+    wait = ATOMIC_WRITE_RETRY_DELAY if delay is None else delay
+
+    last_error = None
+    for attempt in range(1, tries + 1):
+        try:
+            _atomic_write_text_once(path, text)
+            return
+        except OSError as exc:
+            last_error = exc
+            if attempt < tries:
+                time.sleep(wait * attempt)
+    raise last_error
+
+
+def _atomic_write_text_once(path, text):
+    """原子写一次（不重试）。"""
+    folder = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".courses-", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+# 原子写的重试参数（与回滚同一套思路，见 rollback_created 的注释）
+ATOMIC_WRITE_RETRIES = 8
+ATOMIC_WRITE_RETRY_DELAY = 0.05
+
+
+# 回滚时的重试参数。
+# ★ 为什么必须重试：Windows 上删除文件/目录可能**瞬时**失败 ——
+#   杀毒软件正在扫描、资源管理器/索引器刚打开过、系统还在收尾上一次删除，
+#   都会让 os.unlink / os.rmdir 抛 WinError 32（共享冲突）或 WinError 5（拒绝访问）。
+#   这些锁通常在几十毫秒内释放，但**一次都不重试**就会让回滚静默放弃，
+#   留下半成品目录/文件。慢磁盘 + 实时杀毒的环境下这是**稳定复现**的，
+#   快机器上只是碰巧躲过 —— 典型的"我这儿过、你那儿红"。
+ROLLBACK_RETRIES = 8
+ROLLBACK_RETRY_DELAY = 0.05        # 秒；第 n 次失败后等 n * 0.05 秒，总预算约 1.8 秒
+
+
+def _rollback_step(kind, path, expected):
+    """尝试回滚一项。返回 True 表示"这项已经处理完（删了或确认不该删）"。
+
+    抛 OSError 表示**这次没成功**，调用方会稍后重试。
+    """
+    if kind == "dir":
+        if not os.path.isdir(path):
+            return True
+        if os.listdir(path):
+            # 里面还有东西 → 说明并非（或已不再是）我们刚建的空目录，
+            # 宁可留着也不能删用户的东西
+            return True
+        os.rmdir(path)
+        return True
+
+    if kind == "file":
+        if not os.path.isfile(path):
+            return True
+        # ★ Windows 上不能删除仍被打开的文件（WinError 32）：
+        #   先读完、退出 with 关闭句柄，再删
+        with io.open(path, encoding="utf-8") as fh:
+            unchanged = expected is not None and fh.read() == expected
+        if not unchanged:
+            # 内容已被人改过 → 不是我们的东西了，保留
+            return True
+        os.unlink(path)
+        return True
+
+    return True
+
+
+def rollback_created(created, retries=None, delay=None):
+    """回滚**本次操作新建**的内容，返回没能清掉的残留列表。
+
+    ★ 安全原则（任务书第 1.6 条）：绝不能删除用户已有目录或文件。
+      所以每一步都先确认"这是我们刚建的、而且没被人动过"：
+        · 目录 → 必须为空才删
+        · 文件 → 内容必须与我们刚写入的完全一致才删
+      任何一项对不上就跳过（宁可留垃圾，也不误删用户数据）。
+
+    ★ 健壮性：瞬时失败（Windows 共享冲突 / 拒绝访问）会**退避重试**，
+      而不是一次失败就永远放弃。详见 ROLLBACK_RETRIES 的注释。
+
+    返回：[(kind, path, exc), ...] —— 重试耗尽后仍然没清掉的项。
+          （调用方负责把这件事说出去；静默失败正是上一次踩的坑。）
+    """
+    tries = ROLLBACK_RETRIES if retries is None else retries
+    wait = ROLLBACK_RETRY_DELAY if delay is None else delay
+
+    leftovers = []
+    for kind, path, expected in reversed(created):
+        last_error = None
+        for attempt in range(1, tries + 1):
+            try:
+                _rollback_step(kind, path, expected)
+                last_error = None
+                break
+            except OSError as exc:
+                last_error = exc
+                if attempt < tries:
+                    time.sleep(wait * attempt)
+        if last_error is not None:
+            leftovers.append((kind, path, last_error))
+    return leftovers
+
+
+def add_course(root, course_id, name, data_dir, language="zh", category="school"):
+    """登记一门新课程：校验 → 建目录 → 建提示词 → 原子写 courses.yaml。
+
+    只做「新建」：已存在的 id / 已被占用的数据目录一律报错，绝不覆盖任何东西。
+    写入失败时只回滚本次新建且仍为空/未被改动的内容。
+    """
+    course_id = (course_id or "").strip()
+    name = (name or "").strip()
+    language = (language or "zh").strip()
+    category = (category or "school").strip()
+
+    # ---- 1) 全部输入校验（在任何写操作之前完成）----
+    if not re.match(r"^[a-z][a-z0-9-]{1,30}$", course_id):
+        raise ValueError("课程 id 只能用小写字母、数字、连字符，且以字母开头（2–31 位）")
+    if not name:
+        raise ValueError("课程名不能为空")
+    if len(name) > 40:
+        raise ValueError("课程名最多 40 个字符")
+    data_dir = validate_data_dir(data_dir or name or course_id)
+    if language not in ("zh", "auto", "en", "ja", "ko"):
+        raise ValueError("语言只支持 zh / auto / en / ja / ko")
+    if category not in ("school", "outside"):
+        raise ValueError("分类只支持 school（校内）/ outside（校外）")
+
+    yaml_path = os.path.join(root, "courses.yaml")
+    if not os.path.isfile(yaml_path):
+        raise ValueError("找不到 courses.yaml")
+
+    prompt_rel = "prompts/courses/%s.md" % course_id
+    prompt_abs = os.path.join(root, prompt_rel)
+    template_abs = os.path.join(root, "prompts", "courses", "_template.md")
+
+    sub_dirs = [
+        os.path.join("data", data_dir, "notes"),
+        os.path.join("transcripts", data_dir),
+        os.path.join("audio", data_dir),
+    ]
+
+    # ---- 2) 资源检查：id / 数据目录 / 已有内容 ----
+    # 加锁：读-判断-写 必须是一个整体，否则两个并发请求可能都通过检查
+    with _COURSES_WRITE_LOCK:
+        _defaults, courses = _parse_courses(root)
+
+        if course_id in {c.get("id") for c in courses}:
+            raise ValueError("课程 id 已存在：%s" % course_id)
+        if os.path.isfile(prompt_abs):
+            raise ValueError("提示词文件已存在：%s" % prompt_rel)
+
+        for c in courses:
+            other = (c.get("data_dir") or c.get("id") or "").strip()
+            if other == data_dir:
+                raise ValueError(
+                    "数据目录「%s」已被课程 %s 使用，不能复用（会混在一起）"
+                    % (data_dir, c.get("id")))
+        for sub in sub_dirs:
+            abs_sub = os.path.join(root, sub)
+            if os.path.isdir(abs_sub) and os.listdir(abs_sub):
+                raise ValueError("目录已存在且不为空：%s（请换个数据目录名）" % sub)
+
+        # ---- 3) 开始写：记录每一步新建了什么，失败时按记录回滚 ----
+        created = []
+        try:
+            for sub in sub_dirs:
+                abs_sub = os.path.join(root, sub)
+
+                # 先记下这次**真正会新建**的每一层目录，回滚时才能逐层清掉。
+                # 只记最内层是不够的：`data/<课>/notes` 被删掉后，
+                # 上一层的 `data/<课>` 仍然是本次新建的空壳，会留下来。
+                new_levels = []
+                probe = abs_sub
+                while not os.path.isdir(probe):
+                    new_levels.append(probe)
+                    parent = os.path.dirname(probe)
+                    if parent == probe:
+                        break
+                    probe = parent
+
+                os.makedirs(abs_sub, exist_ok=True)
+                for level in reversed(new_levels):      # 由外到内
+                    created.append(("dir", level, None))
+
+            prompt_body = None
+            if os.path.isfile(template_abs):
+                with io.open(template_abs, encoding="utf-8") as fh:
+                    prompt_body = fh.read().replace("<在这里填课程名>", name)
+                os.makedirs(os.path.dirname(prompt_abs), exist_ok=True)
+                with io.open(prompt_abs, "w", encoding="utf-8", newline="\n") as fh:
+                    fh.write(prompt_body)
+                created.append(("file", prompt_abs, prompt_body))
+
+            # ---- 4) 生成并**验证**新配置，再原子替换 ----
+            with io.open(yaml_path, encoding="utf-8") as fh:
+                old_text = fh.read()
+
+            entry = (
+                "  - id: %s\n"
+                "    data_dir: %s\n"
+                "    name: %s\n"
+                "    category: %s\n"
+                "    prompt: %s\n"
+                "    language: %s\n"
+                "\n"
+            ) % (
+                yaml_scalar(course_id),
+                yaml_scalar(data_dir),
+                yaml_scalar(name),
+                yaml_scalar(category),
+                yaml_scalar(prompt_rel),
+                yaml_scalar(language),
+            )
+
+            marker = "  # ============ 校外 / 课外班课程 ============"
+            if category == "school" and marker in old_text:
+                new_text = old_text.replace(marker, entry + marker, 1)
+            else:
+                new_text = old_text.rstrip("\n") + "\n\n" + entry
+
+            # 替换前先在一个临时文件上验证：新配置必须能被解析器读出来，
+            # 且新课程字段完全等于我们想写的值。验证不过就中止。
+            _verify_new_config(root, new_text, course_id, {
+                "id": course_id, "data_dir": data_dir, "name": name,
+                "category": category, "prompt": prompt_rel,
+                "language": language,
+            })
+
+            atomic_write_text(yaml_path, new_text)
+
+        except BaseException as exc:
+            # 回滚：重试耗尽后仍清不掉的，要**说出来**，不能静默吞掉
+            leftovers = rollback_created(created)
+            if leftovers:
+                detail = "；".join(
+                    "%s（%s）" % (os.path.basename(path), err)
+                    for _kind, path, err in leftovers)
+                message = ("新建课程失败，且回滚未能清理干净：%s。"
+                           "这些是本次操作新建的残留，可手动删除。" % detail)
+                try:
+                    sys.stderr.write("  ⚠️ %s\n" % message)
+                except Exception:                   # noqa: BLE001
+                    pass
+                try:
+                    exc.add_note(message)           # 让 traceback 里也带这条信息
+                except Exception:                   # noqa: BLE001
+                    pass
+            raise
+
+    return {"id": course_id, "name": name, "dataDir": data_dir,
+            "language": language, "category": category,
+            "created": [c[1].replace(root + os.sep, "") for c in created]}
+
+
+def _verify_new_config(root, text, course_id, expected):
+    """在真正替换前，用项目解析器验证新配置：能解析、能读回、字段一致。"""
+    probe = os.path.join(root, ".courses-verify.tmp")
+    with io.open(probe, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(text)
+    try:
+        defaults, courses = _parse_courses_file(probe)
+    finally:
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass
+
+    found = None
+    for c in courses:
+        if c.get("id") == course_id:
+            found = c
+            break
+    if found is None:
+        raise ValueError("内部错误：新配置没有解析出刚添加的课程（已中止，原配置未改动）")
+    for key, want in expected.items():
+        got = found.get(key)
+        if got != want:
+            raise ValueError(
+                "内部错误：字段 %s 写入后读回是 %r，期望 %r（已中止，原配置未改动）"
+                % (key, got, want))
+
+
+def _parse_courses_file(yaml_path):
+    """解析任意路径的 courses 配置；解析器不可用时返回空。
+
+    解析器（summarize）放在 `<root>/src` 下，
+    而配置文件就在 root 里，所以 dirname(yaml_path) 就是项目根。
+    """
+    if not os.path.isfile(yaml_path):
+        return {}, []
+    src = os.path.join(os.path.dirname(os.path.abspath(yaml_path)), "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    import summarize as _s          # noqa: PLC0415
+    return _s.parse_courses_yaml(yaml_path)
+
+
+def _parse_courses(root):
+    """解析 `<root>/courses.yaml`；文件缺失时返回空。"""
+    return _parse_courses_file(os.path.join(root, "courses.yaml"))
+
+
+def read_note(root, course, filename):
+    """安全地读取一篇笔记 —— 只允许 data/<course>/notes/<file>.md。"""
+    if not course or not filename:
+        raise ValueError("缺少参数")
+    # 防目录穿越：只接受纯文件名，且必须是 .md
+    if "/" in filename or "\\" in filename or ".." in filename:
+        raise ValueError("非法文件名")
+    if not filename.endswith(".md"):
+        raise ValueError("只支持 .md")
+    if os.sep in course or "/" in course or ".." in course:
+        raise ValueError("非法课程名")
+
+    path = os.path.join(root, "data", course, "notes", filename)
+    if not os.path.isfile(path):
+        raise FileNotFoundError(filename)
+
+    with io.open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    meta, body = read_frontmatter(text)
+    title = note_title(body, filename)
+    body = strip_leading_h1(body, title)
+    return {
+        "title": title,
+        "meta": meta,
+        "body": body,
+        "linked": linked_notes(root, body),
+    }
+
+
+def linked_notes(root, body):
+    """找出正文里用 [[...]] 或 [文本](文件.md) 引用的其它笔记名。"""
+    names = set()
+    for m in re.finditer(r"\[\[([^\]|]+)", body):
+        names.add(m.group(1).strip())
+    for m in re.finditer(r"\]\(([^)]+\.md)\)", body):
+        names.add(os.path.splitext(os.path.basename(m.group(1)))[0])
+    return sorted(names)
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "classnote-webui/0.2"
+
+    # ---- 由 main() 注入 ----
+    root = DEFAULT_ROOT
+    # 本次运行随机生成的本地 token（不落盘、不进日志、不进 URL）
+    token = None
+    # 允许的 Host 头（含端口）。用于防 DNS rebinding。
+    allowed_hosts = frozenset()
+
+    # =====================================================================
+    # 信任边界
+    #
+    # 只监听 127.0.0.1 并不能挡住"本机上的恶意网页"和 DNS rebinding：
+    #   * 恶意页面可以直接向 127.0.0.1 发请求（CSRF）；
+    #   * 攻击者可以把域名解析到 127.0.0.1，正常浏览器会当成同源。
+    # 所以每个请求都要过三道门：Host → Origin/Sec-Fetch-Site → （写操作）token。
+    # =====================================================================
+
+    def _guard_host(self):
+        """只接受明确的本机主机名 + 实际端口，挡住 DNS rebinding。"""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host and host in self.allowed_hosts:
+            return True
+        self._error("非法 Host：这个服务只接受本机访问", 403)
+        return False
+
+    def _guard_origin(self):
+        """拒绝跨站来源。token 才是主防线，这里是第二道。"""
+        origin = (self.headers.get("Origin") or "").strip().rstrip("/").lower()
+        if origin:
+            ok = any(origin in ("http://" + h, "https://" + h)
+                     for h in self.allowed_hosts)
+            if not ok:
+                self._error("拒绝跨站请求", 403)
+                return False
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site and site not in ("same-origin", "none"):
+            self._error("拒绝跨站请求", 403)
+            return False
+        return True
+
+    def _guard_token(self):
+        """写操作必须携带本地 token（防 CSRF 的核心手段）。"""
+        given = (self.headers.get("X-Classnote-Token") or "").strip()
+        if self.token and given and secrets.compare_digest(given, self.token):
+            return True
+        self._error("缺少或错误的本地令牌", 403)
+        return False
+
+    def _guard_json_body(self):
+        """JSON 接口强制 application/json，堵住 text/plain 的"简单请求"CSRF。"""
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._error("这个接口要求 Content-Type: application/json", 415)
+            return False
+        return True
+
+    def _content_length(self, limit):
+        """读取并校验 Content-Length。返回 None 表示已经回过错误。"""
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            return 0
+        try:
+            n = int(raw)
+        except (TypeError, ValueError):
+            self._error("Content-Length 不合法", 400)
+            return None
+        if n < 0:
+            self._error("Content-Length 不合法", 400)
+            return None
+        if n > limit:
+            self._error("请求体过大（上限 %d 字节）" % limit, 413)
+            return None
+        return n
+
+    # ---- 工具 ----
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("  %s\n" % (fmt % args))
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False, indent=2))
+
+    def _error(self, msg, code=400):
+        self._json({"error": msg}, code)
+
+    # ---- 路由 ----
+
+    def do_GET(self):
+        if not self._guard_host():
+            return
+        if not self._guard_origin():
+            return
+
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path)
+        query = urllib.parse.parse_qs(parsed.query)
+
+        try:
+            if path in ("/", "/index.html"):
+                return self._serve_index()
+            if path == "/api/courses":
+                return self._json({"root": self.root, "courses": list_courses(self.root)})
+            if path == "/api/note":
+                note = read_note(
+                    self.root,
+                    (query.get("course") or [""])[0],
+                    (query.get("file") or [""])[0],
+                )
+                return self._json(note)
+            if path == "/api/jobs":
+                return self._json({"jobs": _jobs().list_jobs(20)})
+            if path.startswith("/api/jobs/"):
+                jid = path[len("/api/jobs/"):].strip("/")
+                return self._json(_jobs().status(jid))
+
+            if path in ("/favicon.ico", "/icon.ico"):
+                icon = os.path.join(HERE, "icon.ico")
+                if os.path.isfile(icon):
+                    return self._serve_file(icon)
+                return self._send(204, b"", "image/x-icon")
+
+            # ★ 静态资源**白名单**：只暴露界面真正需要的文件。
+            #   不要用"webui 目录内文件都能下载"的兜底 —— 那会把 _server.out、
+            #   logs/、build_ppt.py、截图、__pycache__ 甚至以后误放的配置
+            #   一起暴露出去。新增资源时请显式加到这里。
+            return self._error("没有这个地址: %s" % path, 404)
+        except FileNotFoundError as exc:
+            return self._error("找不到: %s" % exc, 404)
+        except KeyError as exc:
+            return self._error("没有这个任务: %s" % exc, 404)
+        except ValueError as exc:
+            return self._error(str(exc), 400)
+        except Exception as exc:                        # noqa: BLE001
+            return self._error("服务器内部错误: %s" % exc, 500)
+
+    def do_POST(self):
+        if not self._guard_host():
+            return
+        if not self._guard_origin():
+            return
+        if not self._guard_token():
+            return
+
+        parsed = urllib.parse.urlparse(self.path)
+        path = urllib.parse.unquote(parsed.path)
+
+        try:
+            # 上传的 body 是原始字节，不走 JSON 分支
+            if path == "/api/upload":
+                return self._handle_upload()
+
+            # 其余接口一律 JSON
+            if not self._guard_json_body():
+                return
+            length = self._content_length(MAX_JSON_BYTES)
+            if length is None:
+                return
+            raw = self.rfile.read(length) if length else b""
+            payload = json.loads(raw.decode("utf-8")) if raw else {}
+
+            if path == "/api/process":
+                audio = (payload.get("path") or "").strip().strip('"')
+                course_id = (payload.get("courseId") or "").strip()
+                language = (payload.get("language") or "").strip() or None
+                if not audio:
+                    return self._error("请填音频路径")
+                if not course_id:
+                    return self._error("请选课程")
+                try:
+                    job_id = _jobs().submit(self.root, audio, course_id,
+                                            language=language)
+                except TypeError:
+                    # jobs.py 还没升级出 language 参数时的兼容路径
+                    job_id = _jobs().submit(self.root, audio, course_id)
+                except _jobs().JobQueueFull as exc:
+                    # 排队满了要明确告诉用户"没排上"，而不是假装成功
+                    return self._error(str(exc), 429)
+                return self._json({"id": job_id}, 202)
+
+            if path == "/api/courses":
+                info = add_course(
+                    self.root,
+                    payload.get("id") or "",
+                    payload.get("name") or "",
+                    payload.get("dataDir") or "",
+                    payload.get("language") or "zh",
+                    payload.get("category") or "school",
+                )
+                return self._json(info, 201)
+
+            if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+                jid = path[len("/api/jobs/"):-len("/cancel")].strip("/")
+                return self._json({"cancelled": bool(_jobs().cancel(jid))})
+
+            return self._error("没有这个地址: %s" % path, 404)
+        except FileNotFoundError as exc:
+            return self._error("找不到: %s" % exc, 404)
+        except KeyError as exc:
+            return self._error("没有这个任务: %s" % exc, 404)
+        except ValueError as exc:
+            return self._error(str(exc), 400)
+        except Exception as exc:                        # noqa: BLE001
+            return self._error("服务器内部错误: %s" % exc, 500)
+
+    def _handle_upload(self):
+        """接收音频上传：流式写盘，绝不一次性读进内存。
+
+        ★ 旧实现按 Content-Length 一次性 `read()` 再写盘：两小时的录音
+          能到几百 MB，多开几个任务就把内存吃光了。
+        ★ 校验顺序：文件名 → 长度 → 流式写 → 内容探测。
+          任何一步失败都**只清理本次新建的文件**。
+        """
+        length = self._content_length(MAX_UPLOAD_BYTES)
+        if length is None:
+            return                                  # 已经回过错误
+        if length <= 0:
+            return self._error("文件是空的", 400)
+
+        raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "")
+        name = os.path.basename(raw_name.replace("\\", "/")).strip()
+        if not name:
+            return self._error("缺少文件名")
+        if not re.search(r"\.(%s)$" % "|".join(
+                e.lstrip(".") for e in AUDIO_UPLOAD_EXTS), name, re.I):
+            return self._error("不认的音频扩展名：%s" % name)
+        if len(name) > 120:
+            return self._error("文件名太长（最多 120 个字符）")
+
+        updir = os.path.join(self.root, ".cache", "uploads")
+        try:
+            os.makedirs(updir, exist_ok=True)
+        except OSError as exc:
+            return self._error("创建上传目录失败：%s" % exc, 500)
+
+        dest = None
+        fh = None
+        written = 0
+        try:
+            dest, fh = create_unique_file(updir, name)
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(UPLOAD_CHUNK, remaining))
+                if not chunk:
+                    raise IOError("接收中断：只收到 %d / %d 字节"
+                                  % (written, length))
+                written += len(chunk)
+                # 双保险：即便 Content-Length 撒谎也不会无限写下去
+                if written > MAX_UPLOAD_BYTES:
+                    raise IOError("超过上传上限")
+                fh.write(chunk)
+                remaining -= len(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
+        except BaseException as exc:
+            # ★ Windows 上必须先关闭句柄才能删除文件（否则 WinError 32）
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                fh = None
+            if dest and os.path.isfile(dest):
+                try:
+                    os.unlink(dest)      # 只清理本次新建的这个文件
+                except OSError:
+                    pass
+            if isinstance(exc, IOError):
+                return self._error("上传失败：%s" % exc, 400)
+            raise
+        finally:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+        # 内容探测：扩展名对了还不够，文件头也得像音频
+        kind = sniff_audio_container(dest)
+        if not kind:
+            try:
+                os.unlink(dest)          # 句柄已关闭，可以安全删除
+            except OSError:
+                pass
+            return self._error(
+                "这个文件的内容不是可识别的音频（扩展名和实际内容不符）", 400)
+
+        return self._json({"path": dest, "bytes": written, "container": kind}, 201)
+
+    def _serve_index(self):
+        """返回前端页面，并把本次运行的 token 注入进去。
+
+        token 只通过这个页面进入前端，不放进 URL、不落盘、不打日志。
+        """
+        path = os.path.join(HERE, "index.html")
+        if not os.path.isfile(path):
+            return self._error("找不到页面", 404)
+        with open(path, "rb") as fh:
+            data = fh.read()
+        data = data.replace(TOKEN_PLACEHOLDER.encode("ascii"),
+                            (self.token or "").encode("utf-8"))
+        self._send(200, data, "text/html; charset=utf-8")
+
+    def _serve_file(self, path):
+        if not os.path.isfile(path):
+            return self._error("找不到页面", 404)
+        ext = os.path.splitext(path)[1].lower()
+        with open(path, "rb") as fh:
+            data = fh.read()
+        self._send(200, data, CONTENT_TYPES.get(ext, "application/octet-stream"))
+
+
+def sniff_audio_container(path):
+    """看文件头判断是不是真音频，返回识别出的容器名或 None。
+
+    ★ 为什么光看扩展名不够：上传接口只校验扩展名的话，把任意文件改名成
+      `.m4a` 就能塞进来，后面转写阶段才会以更难懂的方式失败。
+      这里只读前 16 个字节比对常见容器的魔数，足够拦住"改名混进来"的文件。
+
+    ★ 为什么不用 ffprobe：那要给每次上传起一个子进程，慢且引入外部依赖；
+      本项目坚持零第三方依赖。
+    """
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+    except OSError:
+        return None
+    if len(head) < 4:
+        return None
+
+    if head[4:8] == b"ftyp":                       # mp4 / m4a
+        return "mp4"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "wav"
+    if head[:4] == b"fLaC":
+        return "flac"
+    if head[:4] == b"OggS":
+        return "ogg"
+    if head[:5] == b"#!AMR":
+        return "amr"
+    if head[:3] == b"ID3":                          # mp3 带 ID3 头
+        return "mp3"
+    if head[:16] == b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c":
+        return "asf"                                # wma
+    if head[0] == 0xFF and (head[1] & 0xF0) == 0xF0:
+        return "aac"                                # ADTS
+    if head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+        return "mp3"                                # 无 ID3 的帧同步
+    return None
+
+
+def create_unique_file(folder, filename):
+    """在 folder 里**独占创建**一个新文件，返回 (路径, 已打开的文件对象)。
+
+    ★ 为什么不能"先判断存在、再打开"：两个并发上传会同时看到同一个名字
+      可用，然后互相覆盖 —— 实测就是这么过的（4 个并发只剩 1 个文件）。
+      `O_EXCL` 让"检查 + 创建"成为一步原子操作，撞名时 FileExistsError 重试下一个。
+    """
+    stem, ext = os.path.splitext(filename)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+
+    for i in range(0, 1000):
+        cand_name = filename if i == 0 else "%s-%d%s" % (stem, i, ext)
+        cand = os.path.join(folder, cand_name)
+        try:
+            fd = os.open(cand, flags)
+        except FileExistsError:
+            continue
+        return cand, os.fdopen(fd, "wb")
+
+    # 极端情况（同名文件上千个）：用随机后缀，仍然独占创建
+    while True:
+        cand = os.path.join(folder, "%s-%s%s" % (stem, secrets.token_hex(4), ext))
+        try:
+            fd = os.open(cand, flags)
+        except FileExistsError:
+            continue
+        return cand, os.fdopen(fd, "wb")
+
+
+def _existing_instance(host, port):
+    """端口上是否已经有一个 classnote 在服务？
+
+    ★ 为什么不能靠 bind 失败来判断：http.server.HTTPServer 设了
+      allow_reuse_address = 1，而 **Windows 的 SO_REUSEADDR 允许两个进程绑同一端口**
+      （Linux 上只影响 TIME_WAIT）。所以第二个实例会静默绑定成功、却收不到连接，
+      表现为"点了没反应"。必须主动探活。
+    """
+    import http.client
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=2.0)
+        conn.request("GET", "/api/courses")
+        resp = conn.getresponse()
+        body = resp.read()              # ★ 必须读完整：只读前几千字节会把 JSON 截断，
+        conn.close()                    #   解析失败就会误判成"不是 classnote"
+        if resp.status != 200:
+            return False
+        try:
+            data = json.loads(body.decode("utf-8", "replace"))
+            return isinstance(data.get("courses"), list)
+        except ValueError:
+            # 解析不了也没关系：只要长得像我们的接口就认
+            return b'"courses"' in body and b'"notes"' in body
+    except Exception:                       # noqa: BLE001
+        return False
+
+
+def copy_to_clipboard(text):
+    """把文本放进剪贴板。
+
+    ★ 安全要求：**不能**用 `shell=True` 加字符串拼接。
+      早期版本是 `subprocess.run("echo %s| clip" % text, shell=True)`，
+      `text` 一旦能影响 Host 之类的外部输入，`&`、`|`、引号就会被 shell
+      当成命令解释 —— 本机命令执行。
+      这里改成参数数组 + 标准输入，文本只会作为**数据**穿过管道。
+    """
+    try:
+        subprocess.run(
+            ["clip.exe"],
+            input=str(text).encode("utf-16-le"),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return True
+    except Exception:                       # noqa: BLE001
+        return False
+
+
+def open_url(url):
+    """用系统默认浏览器打开 URL。
+
+    ★ 只走系统关联（webbrowser），**不要**自己找 chrome.exe / quark.exe 去 Popen。
+      实测：程序化拉起的 Chromium 系浏览器在这台机器上会立刻退出
+      （退出码 2147483651 / 21），quark / chrome / msedge 一个都起不来。
+      而 cmd 的 `start "" <url>` 走的是 Explorer 的 shell 关联，反而可靠 ——
+      所以启动器坚持用 .cmd，本函数只作为 `--open` 时的尽力而为。
+    """
+    ok = False
+    try:
+        import webbrowser
+        ok = bool(webbrowser.open(url))
+    except Exception:                       # noqa: BLE001
+        ok = False
+    if not ok:
+        copy_to_clipboard(url)
+    return ok
+
+
+class _Tee:
+    """把输出同时写到控制台和日志文件。
+
+    为什么需要：从快捷方式双击时控制台窗口会随进程退出立刻消失，
+    打不开浏览器之类的错误用户根本来不及看。写一份日志就能事后查。
+    """
+
+    def __init__(self, *streams):
+        self.streams = streams
+
+    def write(self, s):
+        for st in self.streams:
+            try:
+                st.write(s)
+                st.flush()
+            except Exception:               # noqa: BLE001
+                pass
+
+    def flush(self):
+        for st in self.streams:
+            try:
+                st.flush()
+            except Exception:               # noqa: BLE001
+                pass
+
+
+def _install_log():
+    """把 stdout/stderr 复制一份到日志文件。
+
+    优先写 `webui/logs/last-run.log`（项目目录，任何环境下都可写）；
+    写不进去再退回 `%APPDATA%\\classnote\\last-run.log`。
+    """
+    candidates = [
+        os.path.join(HERE, "logs", "last-run.log"),
+    ]
+    if os.environ.get("APPDATA"):
+        candidates.append(os.path.join(os.environ["APPDATA"], "classnote", "last-run.log"))
+
+    for path in candidates:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fh = open(path, "w", encoding="utf-8", newline="\n")
+            sys.stdout = _Tee(sys.stdout, fh)
+            sys.stderr = _Tee(sys.stderr, fh)
+            return path
+        except Exception:                   # noqa: BLE001
+            continue
+    return None
+
+
+def _wait_key(seconds=30):
+    """让控制台窗口别一闪而过 —— 双击启动时用户需要看到提示。
+
+    超时就自己关，避免进程一直挂着。
+    """
+    try:
+        print("  （%d 秒后自动关闭，或按回车立即关闭）" % seconds)
+        import threading
+        import time as _t
+
+        def _bail():
+            _t.sleep(seconds)
+            os._exit(0)
+
+        threading.Thread(target=_bail, daemon=True).start()
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
+    except Exception:                       # noqa: BLE001
+        pass
+
+
+def open_browser_later(url, delay=0.6):
+    """稍等一下再打开浏览器（等服务器真正开始监听）。
+
+    ★ 为什么抽成模块级函数而不是写在 main() 里当闭包：
+      它跑在后台线程里，一旦抛异常（比如曾经漏了 `import time`
+      导致的 NameError）会被线程静默吞掉，表现为
+      "窗口一闪 → 浏览器没开"，极难排查。
+      抽出来之后测试可以直接同步调用它。
+    """
+    time.sleep(delay)
+    return open_url(url)
+
+
+def _port_occupied(host, port, timeout=0.5):
+    """端口上是否已经有人监听。
+
+    ★ 不能用 bind 失败来判断：http.server 设了 allow_reuse_address=1，
+      而 Windows 的 SO_REUSEADDR 允许两个进程绑同一端口，
+      第二个实例会静默绑定成功却收不到连接。
+    """
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(timeout)
+    try:
+        return probe.connect_ex((host, port)) == 0
+    finally:
+        probe.close()
+
+
+def _check_loopback_host(host):
+    """只接受明确支持的本机地址，其他一律拒绝。
+
+    返回 (是否允许, 规范化后的 host)。
+    非法时由调用方打印错误并返回非零 —— 必须在创建 HTTP server **之前**做，
+    否则端口已经监听、token 已经在页面上，限制就形同虚设。
+    """
+    value = (host or "").strip().lower()
+    if value in LOOPBACK_ONLY_HOSTS:
+        return True, value
+    return False, value
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="classnote Web UI")
+    ap.add_argument("--root", default=None,
+                    help="classnote 项目根目录。省略时按常见布局自动识别，"
+                         "识别不出来会明确要求你传这个参数")
+    ap.add_argument("--host", default="127.0.0.1", help="默认只监听本机")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
+    args = ap.parse_args(argv)
+
+    # ① 先限制监听地址：这一步必须在任何副作用之前
+    host_ok, host = _check_loopback_host(args.host)
+    if not host_ok:
+        print("❌ 只允许监听本机（127.0.0.1 或 localhost），收到：%s" % args.host)
+        print("   这个服务是本地-only 的：页面里会带本地令牌，")
+        print("   绑定到 0.0.0.0 或局域网地址等于把令牌发给同网段的所有人。")
+        print("   要远程访问请另做鉴权方案，本项目暂不支持。")
+        return 1
+    args.host = host
+
+    root = os.path.abspath(args.root) if args.root else _detect_default_root()
+    if root is None:
+        print("❌ 没能自动判断 classnote 项目根目录在哪。")
+        print("   请显式指定：--root <包含 data/ 的目录>")
+        print("   例如： python server.py --root ..\\classnote")
+        return 1
+    if not os.path.isdir(os.path.join(root, "data")):
+        print("❌ 这个目录下没有 data/：%s" % root)
+        print("   用 --root 指向 classnote 项目根目录。")
+        return 1
+
+    Handler.root = root
+    url = "http://%s:%d/" % (args.host, args.port)
+
+    # 初始化任务系统：加载历史状态、启动唯一的串行 worker。
+    # 历史里 running/queued 的任务会被标成 interrupted（**不会自动重跑**）。
+    try:
+        _jobs().init(root)
+    except Exception as exc:                        # noqa: BLE001
+        print("⚠️  任务系统初始化失败（界面浏览仍可用）：%s" % exc)
+
+    # ---- 本地信任边界 ----
+    # 每次启动生成一个随机 token：只活在本进程内存 + 本进程返回的页面里。
+    # 不写文件、不打印、不放进 URL —— 日志和环境变量都可能被别人看到。
+    Handler.token = secrets.token_urlsafe(24)
+    allowed = {"%s:%d" % (args.host, args.port)}
+    if args.host in ("127.0.0.1", "localhost"):
+        allowed.update({
+            "127.0.0.1:%d" % args.port,
+            "localhost:%d" % args.port,
+            "[::1]:%d" % args.port,
+        })
+    Handler.allowed_hosts = frozenset(h.lower() for h in allowed)
+
+    # ① 已经有一个 classnote 在跑？自己开浏览器，然后退出。
+    #    ★ 由**本进程**打开，不要委托给运行中的实例：
+    #      运行中的实例可能来自受限环境（例如 agent 沙箱里起的），
+    #      而浏览器在那种环境里起不来（Chrome 需要命名管道做 IPC）。
+    #      双击启动的这个进程反而在正常桌面环境里，能成功。
+    if _existing_instance(args.host, args.port):
+        print("classnote Web UI 已经在运行：%s" % url)
+        if args.open:
+            ok = open_url(url)
+            print("  已打开：%s" % url if ok else
+                  "  浏览器没弹出来，地址已复制到剪贴板：%s" % url)
+        else:
+            print("  请手动访问：%s" % url)
+        _wait_key(20)
+        return 0
+
+    # ② 端口被别的程序占着
+    if _port_occupied(args.host, args.port):
+        print("❌ 端口 %d 被其它程序占用了（不是 classnote）。" % args.port)
+        print("   换个端口：--port 8800")
+        return 1
+
+    try:
+        httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as exc:
+        print("❌ 绑定端口失败：%s" % exc)
+        return 1
+    print("classnote Web UI")
+    print("  项目根 : %s" % root)
+    print("  地址   : %s" % url)
+    print("  只读   : 浏览不会改任何文件；处理新录音会真的跑流水线")
+    print("  停止   : Ctrl+C 或直接关掉这个窗口")
+    print("")
+
+    if args.open:
+        threading.Thread(target=open_browser_later, args=(url,),
+                         daemon=True).start()
+    else:
+        print("  浏览器没自动打开的话，请手动访问：%s" % url)
+        print("")
+
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止。")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    _LOG_PATH = _install_log()
+    try:
+        _code = main()
+    finally:
+        if _LOG_PATH:
+            try:
+                sys.stdout.streams[0].write("\n[日志] %s\n" % _LOG_PATH)
+                sys.stdout.streams[0].flush()
+            except Exception:               # noqa: BLE001
+                pass
+    sys.exit(_code)

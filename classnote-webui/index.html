@@ -1,0 +1,1170 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<!-- 本地令牌由服务端在返回本页时注入（不落盘、不进 URL、不进日志） -->
+<script>window.__CN_TOKEN__="__CLASSNOTE_TOKEN__";</script>
+<title>classnote</title>
+<style>
+  /* ---------- 设计令牌 ---------- */
+  :root{
+    --paper:#FAFAF7;
+    --ink:#17181A;
+    --ink-2:#6A6E75;
+    --ink-3:#9A9EA4;
+    --rule:#E3E3DE;
+    --rule-soft:#EFEFEA;
+    --marker:#F4DE6A;
+
+    --sans:"Source Han Sans SC","Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    --serif:"Source Han Serif SC","Noto Serif SC","Songti SC",SimSun,serif;
+
+    --measure:52em;   /* ≈884px，中文约 52 字一行；基本吃满中栏 */
+  }
+
+  *{box-sizing:border-box;}
+  html,body{height:100%;}
+  body{
+    margin:0;
+    background:var(--paper);
+    color:var(--ink);
+    font-family:var(--sans);
+    font-size:15px;
+    line-height:1.6;
+    -webkit-font-smoothing:antialiased;
+  }
+  button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left;}
+  :focus-visible{outline:2px solid var(--ink);outline-offset:3px;}
+
+  /* ---------- 整体框架 ---------- */
+  .app{
+    display:grid;
+    grid-template-columns:236px minmax(0,1fr) 208px;
+    min-height:100vh;
+    max-width:1560px;
+    margin:0 auto;
+  }
+
+  /* ---------- 左栏：课程 ---------- */
+  .side{
+    border-right:1px solid var(--rule);
+    padding:40px 0 44px 40px;
+    position:sticky;
+    top:0;
+    align-self:start;
+    height:100vh;
+    overflow-y:auto;
+  }
+  .wordmark{
+    font-family:var(--serif);
+    font-size:25px;
+    letter-spacing:.005em;
+    margin:0 0 5px;
+    line-height:1.2;
+  }
+  .tagline{
+    color:var(--ink-3);
+    font-size:13px;
+    margin:0 0 34px;
+  }
+  .side h2{
+    font-size:12.5px;
+    font-weight:600;
+    color:var(--ink-3);
+    margin:0 0 12px;
+    letter-spacing:.05em;
+  }
+  .courses{list-style:none;margin:0;padding:0;}
+  .courses button{
+    display:flex;
+    align-items:baseline;
+    gap:10px;
+    width:100%;
+    padding:7px 0 7px 11px;
+    margin-left:-11px;
+    color:var(--ink-2);
+    border-left:2px solid transparent;
+    line-height:1.4;
+    font-size:15px;
+  }
+  .courses button:hover{color:var(--ink);}
+  .courses button[aria-current="true"]{
+    color:var(--ink);
+    border-left-color:var(--ink);
+    font-weight:600;
+  }
+  .courses .n{
+    margin-left:auto;
+    color:var(--ink-3);
+    font-size:13px;
+    font-variant-numeric:tabular-nums;
+  }
+
+  /* ---------- 右栏：本讲大纲 ---------- */
+  .outline{
+    border-left:1px solid var(--rule-soft);
+    padding:40px 26px 44px 20px;
+    position:sticky;
+    top:0;
+    align-self:start;
+    height:100vh;
+    overflow-y:auto;
+    font-size:12.5px;
+  }
+  .outline h2{
+    font-size:12px;
+    font-weight:600;
+    color:var(--ink-3);
+    margin:0 0 12px;
+    letter-spacing:.05em;
+  }
+  .outline ol{list-style:none;margin:0;padding:0;}
+  .outline li{margin:0;}
+  .outline a{
+    display:flex;
+    gap:7px;
+    padding:4px 0 4px 9px;
+    margin-left:-9px;
+    border-left:2px solid transparent;
+    color:var(--ink-2);
+    text-decoration:none;
+    line-height:1.5;
+  }
+  .outline a:hover{color:var(--ink);}
+  .outline a.active{
+    color:var(--ink);
+    border-left-color:var(--ink);
+    font-weight:600;
+  }
+  .outline .num{
+    color:var(--ink-3);
+    font-variant-numeric:tabular-nums;
+    flex:0 0 auto;
+    font-size:11.5px;
+    padding-top:1px;
+  }
+  .outline a.active .num{color:var(--ink-2);}
+  .outline .txt{flex:1 1 auto;min-width:0;}
+  .outline .empty{
+    color:var(--ink-3);
+    font-size:12.5px;
+  }
+
+  /* ---------- 中栏 ---------- */
+  .main{
+    padding:40px 52px 160px;
+    min-width:0;
+  }
+  .head{
+    display:flex;
+    align-items:baseline;
+    justify-content:space-between;
+    gap:24px;
+    margin-bottom:26px;
+  }
+  .head h1{
+    font-family:var(--serif);
+    font-size:28px;
+    font-weight:600;
+    margin:0;
+    line-height:1.3;
+  }
+  .head .counts{
+    color:var(--ink-3);
+    font-size:13px;
+    white-space:nowrap;
+    font-variant-numeric:tabular-nums;
+  }
+  .head .tools{display:flex;align-items:baseline;gap:18px;}
+
+  /* ---------- 处理新录音 ---------- */
+  .toggle{
+    font-size:14px;
+    line-height:1;
+    padding:11px 20px;
+    background:var(--ink);
+    color:var(--paper);
+    border:1px solid var(--ink);
+    transition:background-color .12s ease, color .12s ease;
+  }
+  .toggle:hover{background:transparent;color:var(--ink);}
+  .toggle.open{background:transparent;color:var(--ink);}
+  .process{
+    border-top:1px solid var(--rule);
+    border-bottom:1px solid var(--rule);
+    padding:18px 0 16px;
+    margin:0 0 18px;
+  }
+  .process[hidden]{display:none;}
+  .process-row{
+    display:flex;
+    align-items:center;
+    gap:12px;
+    flex-wrap:wrap;
+  }
+  .process label{font-size:13px;color:var(--ink-3);}
+  .process input[type=text]{
+    flex:1 1 320px;
+    min-width:200px;
+    font:inherit;
+    font-size:13.5px;
+    padding:7px 10px;
+    border:1px solid var(--rule);
+    background:#fff;
+    color:var(--ink);
+  }
+  .process input[type=text]:focus{outline:2px solid var(--ink);outline-offset:-1px;}
+  .process select{
+    font:inherit;
+    font-size:13.5px;
+    padding:7px 8px;
+    border:1px solid var(--rule);
+    background:#fff;
+    color:var(--ink);
+  }
+  .process .go{
+    font-size:13.5px;
+    padding:7px 16px;
+    border:1px solid var(--ink);
+    background:var(--ink);
+    color:var(--paper);
+  }
+  .process .go:disabled{opacity:.4;cursor:default;}
+  .process-note{
+    margin:10px 0 0;
+    font-size:12.5px;
+    color:var(--ink-3);
+    line-height:1.6;
+  }
+  .process-note code{font-size:.94em;background:#F1F1EC;padding:.05em .3em;}
+  .drop{
+    margin-top:12px;
+    border:1px dashed var(--rule);
+    padding:14px;
+    text-align:center;
+    font-size:13px;
+    color:var(--ink-3);
+  }
+  .drop.over{border-color:var(--ink);color:var(--ink);background:#F4F4EF;}
+  .jobbox{margin-top:14px;font-size:13px;}
+  .jobbox dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:0 0 10px;}
+  .jobbox dt{color:var(--ink-3);}
+  .jobbox dd{margin:0;}
+  .jobbox .bar{
+    height:3px;background:var(--rule);margin:0 0 10px;overflow:hidden;
+  }
+  .jobbox .bar i{display:block;height:100%;background:var(--ink);width:0;transition:width .3s ease;}
+  .jobbox .err{color:#8C2F1D;}
+
+  .newcourse{
+    margin-top:20px;
+    padding-top:14px;
+    border-top:1px solid var(--rule-soft);
+  }
+  .newcourse summary{
+    font-size:13px;
+    color:var(--ink-2);
+    cursor:pointer;
+    padding:4px 0;
+    list-style:none;
+  }
+  .newcourse summary::-webkit-details-marker{display:none;}
+  .newcourse summary::before{content:"＋ ";color:var(--ink-3);}
+  .newcourse[open] summary::before{content:"－ ";}
+  .newcourse summary:hover{color:var(--ink);}
+  .nc-form{
+    display:flex;
+    flex-direction:column;
+    gap:6px;
+    margin-top:10px;
+  }
+  .nc-form label{font-size:11.5px;color:var(--ink-3);}
+  .nc-form input,.nc-form select{
+    font:inherit;
+    font-size:13px;
+    padding:6px 8px;
+    border:1px solid var(--rule);
+    background:#fff;
+    color:var(--ink);
+    width:100%;
+  }
+  .nc-form input:focus,.nc-form select:focus{outline:2px solid var(--ink);outline-offset:-1px;}
+  .nc-form .go{
+    font-size:13px;
+    padding:8px 12px;
+    margin-top:4px;
+    border:1px solid var(--ink);
+    background:var(--ink);
+    color:var(--paper);
+  }
+  .nc-form .go:disabled{opacity:.4;cursor:default;}
+  .newcourse .process-note{font-size:11.5px;line-height:1.55;margin-top:8px;}
+
+  /* ---------- 讲次刻度尺（唯一"大胆"的地方） ---------- */
+  .rail{
+    position:sticky;
+    top:0;
+    z-index:5;
+    background:var(--paper);
+    display:flex;
+    padding:10px 0 22px;
+    margin:0 0 10px;
+    overflow-x:auto;
+    scrollbar-width:thin;
+    box-shadow:0 12px 0 -11px var(--rule);   /* 滚动时的一条细基线 */
+  }
+  .rail::after{                 /* 刻度基线 */
+    content:"";
+    position:absolute;
+    left:0;right:0;
+    top:23px;
+    height:1px;
+    background:var(--rule);
+  }
+  .tick{
+    position:relative;
+    flex:0 0 auto;
+    min-width:58px;
+    padding:0 14px 0 0;
+  }
+  .tick .mark{                  /* 刻度线 */
+    display:block;
+    width:1px;
+    height:7px;
+    margin:9px 0 0 0;
+    background:var(--ink-3);
+    transition:height .12s ease, background-color .12s ease;
+  }
+  .tick .label{
+    display:block;
+    margin-top:10px;
+    font-size:16px;
+    font-weight:500;
+    color:var(--ink-3);
+    white-space:nowrap;
+    line-height:1.25;
+  }
+  .tick:hover .label{color:var(--ink-2);}
+  .tick:hover .mark{height:11px;background:var(--ink-2);}
+  .tick[aria-current="true"] .mark{height:16px;background:var(--ink);}
+  .tick[aria-current="true"] .label{
+    color:var(--ink);
+    font-weight:700;
+    /* 荧光笔：唯一的彩色，只标"当前读到哪一讲" */
+    background:linear-gradient(transparent 60%, var(--marker) 60%, var(--marker) 94%, transparent 94%);
+    width:max-content;
+    padding-right:2px;
+  }
+  .tick .aux{                   /* 汇报/汇总类角标 */
+    display:block;
+    margin-top:4px;
+    font-size:11px;
+    color:var(--ink-3);
+    white-space:nowrap;
+  }
+  .tick[aria-current="true"] .aux{color:var(--ink-2);}
+
+  /* ---------- 文章 ---------- */
+  .doc{max-width:var(--measure);}
+  .doc-top{
+    display:flex;
+    align-items:baseline;
+    gap:18px;
+    flex-wrap:wrap;
+    padding-bottom:14px;
+    border-bottom:1px solid var(--rule);
+    margin-bottom:30px;
+  }
+  .doc-title{
+    font-family:var(--serif);
+    font-size:22px;
+    font-weight:600;
+    margin:0;
+    line-height:1.35;
+  }
+  .facts{
+    display:flex;
+    gap:18px;
+    color:var(--ink-3);
+    font-size:12.5px;
+    font-variant-numeric:tabular-nums;
+    margin-left:auto;
+  }
+  .facts b{font-weight:500;color:var(--ink-2);}
+
+  .body{font-family:var(--serif);font-size:17px;line-height:1.92;}
+  .body > *:first-child{margin-top:0;}
+  .body h1,.body h2,.body h3,.body h4{
+    font-family:var(--sans);
+    line-height:1.45;
+    margin:2.1em 0 .7em;
+  }
+  .body h1{font-size:21px;font-weight:700;}
+  .body h2{
+    font-size:16.5px;
+    font-weight:700;
+    padding-top:.7em;
+    border-top:1px solid var(--rule-soft);
+  }
+  .body h3{font-size:15px;font-weight:600;color:var(--ink-2);}
+  .body h4{font-size:14px;font-weight:600;color:var(--ink-2);}
+  .body p{margin:0 0 1.05em;}
+  .body ul,.body ol{margin:0 0 1.05em;padding-left:1.4em;}
+  .body li{margin:.28em 0;}
+  .body li > p{margin:0;}
+  .body blockquote{
+    margin:1.4em 0;
+    padding:0 0 0 18px;
+    border-left:2px solid var(--ink);
+    color:var(--ink-2);
+  }
+  .body blockquote p{margin:0 0 .6em;}
+  .body blockquote p:last-child{margin-bottom:0;}
+  .body hr{
+    border:0;
+    border-top:1px solid var(--rule);
+    margin:2.4em 0;
+  }
+  .body code{
+    font-family:ui-monospace,Consolas,"Courier New",monospace;
+    font-size:.87em;
+    background:#F1F1EC;
+    padding:.1em .34em;
+    border-radius:2px;
+  }
+  .body pre{
+    background:#F4F4EF;
+    border-left:2px solid var(--rule);
+    padding:14px 16px;
+    overflow-x:auto;
+    margin:0 0 1.2em;
+    line-height:1.6;
+  }
+  .body pre code{background:none;padding:0;font-size:.84em;}
+  .body table{
+    border-collapse:collapse;
+    width:100%;
+    margin:0 0 1.5em;
+    font-family:var(--sans);
+    font-size:13.5px;
+    line-height:1.55;
+  }
+  .body th,.body td{
+    border-bottom:1px solid var(--rule-soft);
+    padding:8px 10px;
+    text-align:left;
+    vertical-align:top;
+  }
+  .body th{
+    border-bottom-color:var(--rule);
+    font-weight:600;
+    color:var(--ink-2);
+  }
+  .body strong{font-weight:700;}
+  .body a{color:var(--ink);text-underline-offset:3px;}
+
+  /* ---------- 状态 ---------- */
+  .empty{
+    max-width:44ch;
+    color:var(--ink-2);
+    font-family:var(--sans);
+    font-size:14px;
+    line-height:1.75;
+  }
+  .empty h3{font-family:var(--serif);font-size:18px;margin:0 0 8px;color:var(--ink);}
+  .err{color:#8C2F1D;}
+  .loading{color:var(--ink-3);font-size:13px;}
+
+  @media (max-width:1240px){
+    .app{grid-template-columns:220px minmax(0,1fr);}
+    .outline{display:none;}
+  }
+  @media (max-width:820px){
+    .app{grid-template-columns:1fr;}
+    .side{
+      position:static;height:auto;border-right:0;border-bottom:1px solid var(--rule);
+      padding:26px 22px 20px;
+    }
+    .main{padding:28px 22px 100px;}
+    .head h1{font-size:22px;}
+    .body{font-size:16px;line-height:1.85;}
+    .rail{position:static;}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *{transition:none !important;animation:none !important;}
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <p class="wordmark">classnote</p>
+    <p class="tagline">课堂录音转结构化笔记</p>
+    <h2>课程</h2>
+    <ul class="courses" id="courses"></ul>
+
+    <details class="newcourse" id="newCourseBox">
+      <summary>新建课程</summary>
+      <div class="nc-form">
+        <label for="newId">id（小写英文）</label>
+        <input id="newId" type="text" spellcheck="false" placeholder="safety-education">
+        <label for="newName">课程名</label>
+        <input id="newName" type="text" placeholder="示例课程">
+        <label for="newLang">语言</label>
+        <select id="newLang">
+          <option value="zh">中文 zh</option>
+          <option value="auto">自动 auto（含英文）</option>
+          <option value="en">英文 en</option>
+        </select>
+        <button class="go" id="newCourseBtn" type="button">创建课程</button>
+      </div>
+      <p class="process-note" id="newCourseNote">
+        会建目录、复制提示词模板、在 <code>courses.yaml</code> 登记。已存在的 id 会被拒绝。
+      </p>
+    </details>
+  </aside>
+
+  <main class="main">
+    <div class="head">
+      <h1 id="courseName">—</h1>
+      <div class="tools">
+        <span class="counts" id="courseCounts"></span>
+        <button class="toggle" id="toggleProcess" type="button">处理新录音</button>
+      </div>
+    </div>
+
+    <section class="process" id="process" hidden>
+      <div class="process-row">
+        <label for="audioPath">音频路径</label>
+        <input id="audioPath" type="text" spellcheck="false"
+               placeholder="D:\...\示例课程2.m4a   或直接拖文件进来">
+        <label for="courseSel">课程</label>
+        <select id="courseSel"></select>
+        <label for="langSel">语言</label>
+        <select id="langSel">
+          <option value="">跟随课程</option>
+          <option value="zh">中文 zh</option>
+          <option value="auto">自动 auto</option>
+          <option value="en">英文 en</option>
+        </select>
+        <button class="go" id="startBtn" type="button">开始处理</button>
+      </div>
+      <p class="process-note" id="processNote">
+        直接粘贴路径不会复制文件；拖进来则会先存到 <code>.cache/uploads/</code>。
+        处理过程会跑 GPU 转写和一次 API 整理，费用约 ¥0.1。
+      </p>
+      <div class="drop" id="dropZone">把音频文件拖到这里</div>
+      <div class="jobbox" id="jobBox" hidden></div>
+    </section>
+
+    <nav class="rail" id="rail" aria-label="讲次"></nav>
+
+    <article class="doc" id="doc">
+      <p class="empty">从左边选一门课。</p>
+    </article>
+  </main>
+
+  <aside class="outline" id="outline" aria-label="本讲大纲"></aside>
+</div>
+
+<script>
+// ---------------------------------------------------------------------------
+// 本地令牌：写接口（提交任务 / 上传 / 新建课程 / 取消）必须带这个请求头。
+// 服务端每次启动随机生成，注入在页面顶部；不落盘、不进 URL。
+// 带自定义头的请求会触发 CORS 预检，恶意网页因此无法伪造写操作。
+// ---------------------------------------------------------------------------
+const CN_TOKEN = (typeof window.__CN_TOKEN__ === 'string') ? window.__CN_TOKEN__ : '';
+function authHeaders(extra){
+  const h = Object.assign({}, extra || {});
+  if(CN_TOKEN){ h['X-Classnote-Token'] = CN_TOKEN; }
+  return h;
+}
+
+// ---------------------------------------------------------------------------
+// 极简 Markdown → HTML（够用即可：标题/段落/列表/引用/表格/代码/行内格式）
+//
+// ★ 这一块是**纯函数**，不碰 DOM 和网络，外面用 TESTABLE_PURE_* 标记圈起来，
+//   供 tests/markdown-security.test.mjs 从 index.html 里原样提取后测试。
+//   改动时请保持这两个标记完整，否则 Markdown 安全测试会直接失败（故意的）。
+// ---------------------------------------------------------------------------
+// ==== TESTABLE_PURE_START ====
+function esc(s){
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+// 属性上下文：esc() 不够，双引号能逃出 href="…" 并注入 onerror 之类
+function escAttr(s){
+  return esc(String(s)).replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+// 链接协议白名单：笔记正文来自模型输出，属于不可信输入
+function safeHref(raw){
+  const u = String(raw == null ? '' : raw).trim();
+  if(!u){ return null; }
+  // 控制字符一律拒绝：浏览器可能把 "java\tscript:" 规范化成 "javascript:"
+  // 从而绕过下面的协议检查 —— 这类输入没有任何正当用途。
+  if(/[\u0000-\u001F\u007F]/.test(u)){ return null; }
+  // 只认 http/https/mailto；javascript:/data:/vbscript:/file: 一律拒绝
+  const m = /^([a-zA-Z][a-zA-Z0-9+.\-]*):/.exec(u);
+  if(m){
+    const scheme = m[1].toLowerCase();
+    return (scheme === 'http' || scheme === 'https' || scheme === 'mailto') ? u : null;
+  }
+  // 没有协议前缀 → 站内相对链接，允许。
+  // 注意这里也放行 `//host/x`（协议相对）和反斜杠路径：它们只会指向外部地址，
+  // 不构成脚本执行向量，且笔记里偶尔会用到。
+  return u;
+}
+function inline(s){
+  // ① 先把链接从句子里摘出来（占位符保护），避免转义后的字符串再被当 HTML 拼
+  const links = [];
+  let t = String(s).replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url)=>{
+    links.push({label: label, url: url});
+    return '\u0000L' + (links.length - 1) + '\u0000';
+  });
+  // ② 对剩余文本做转义，再套行内格式
+  t = esc(t);
+  t = t.replace(/`([^`]+)`/g, (m,p)=>'<code>'+p+'</code>');
+  t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  t = t.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  // ③ 把链接换回来：协议不在白名单的，只保留文字，不生成 <a>
+  t = t.replace(/\u0000L(\d+)\u0000/g, (m, i)=>{
+    const link = links[+i];
+    if(!link){ return ''; }
+    const href = safeHref(link.url);
+    if(!href){ return esc(link.label); }
+    return '<a href="'+escAttr(href)+'" target="_blank" rel="noopener noreferrer">'
+         + esc(link.label) + '</a>';
+  });
+  return t;
+}
+// ==== TESTABLE_PURE_END ====
+function mdToHtml(src){
+  const lines = src.replace(/\r\n/g,'\n').split('\n');
+  const out = [];
+  let i = 0;
+  let para = [];
+  let list = null;      // 'ul' | 'ol'
+  let quote = [];
+  let code = null;      // {lang, lines}
+
+  const flushPara = () => {
+    if(para.length){ out.push('<p>'+inline(para.join(' '))+'</p>'); para = []; }
+  };
+  const flushList = () => {
+    if(list){ out.push('</'+list+'>'); list = null; }
+  };
+  const flushQuote = () => {
+    if(quote.length){
+      out.push('<blockquote>'+quote.map(q=>'<p>'+inline(q)+'</p>').join('')+'</blockquote>');
+      quote = [];
+    }
+  };
+  const flushAll = () => { flushPara(); flushList(); flushQuote(); };
+
+  while(i < lines.length){
+    const raw = lines[i];
+    const line = raw.replace(/\s+$/,'');
+
+    // 代码块
+    if(code){
+      if(/^```/.test(line)){
+        out.push('<pre><code>'+esc(code.join('\n'))+'</code></pre>');
+        code = null;
+      } else {
+        code.push(raw);
+      }
+      i++; continue;
+    }
+    if(/^```/.test(line)){
+      flushAll();
+      code = [];
+      i++; continue;
+    }
+
+    if(!line.trim()){ flushAll(); i++; continue; }
+
+    // 分隔线
+    if(/^(-{3,}|\*{3,}|_{3,})$/.test(line.trim())){
+      flushAll(); out.push('<hr>'); i++; continue;
+    }
+
+    // 标题
+    const h = line.match(/^(#{1,6})\s+(.*)$/);
+    if(h){
+      flushAll();
+      const lv = h[1].length;
+      out.push('<h'+lv+'>'+inline(h[2].trim())+'</h'+lv+'>');
+      i++; continue;
+    }
+
+    // 表格
+    if(/^\s*\|/.test(line) && i+1 < lines.length && /^\s*\|[\s:|-]+\|?\s*$/.test(lines[i+1])){
+      flushAll();
+      const cells = row => row.replace(/^\s*\|/,'').replace(/\|\s*$/,'').split('|').map(c=>c.trim());
+      const head = cells(line);
+      i += 2;
+      const rows = [];
+      while(i < lines.length && /^\s*\|/.test(lines[i])){
+        rows.push(cells(lines[i])); i++;
+      }
+      out.push('<table><thead><tr>'+head.map(c=>'<th>'+inline(c)+'</th>').join('')+'</tr></thead><tbody>'
+        + rows.map(r=>'<tr>'+r.map(c=>'<td>'+inline(c)+'</td>').join('')+'</tr>').join('')
+        + '</tbody></table>');
+      continue;
+    }
+
+    // 引用
+    if(/^>\s?/.test(line)){
+      flushPara(); flushList();
+      quote.push(line.replace(/^>\s?/,''));
+      i++; continue;
+    } else {
+      flushQuote();
+    }
+
+    // 列表
+    const ul = line.match(/^\s*[-*+]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    if(ul || ol){
+      flushPara();
+      const want = ul ? 'ul' : 'ol';
+      if(list !== want){ flushList(); out.push('<'+want+'>'); list = want; }
+      out.push('<li>'+inline((ul||ol)[1])+'</li>');
+      i++; continue;
+    } else {
+      flushList();
+    }
+
+    // 段落
+    para.push(line.trim());
+    i++;
+  }
+  if(code) out.push('<pre><code>'+esc(code.join('\n'))+'</code></pre>');
+  flushAll();
+  return out.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// 状态
+// ---------------------------------------------------------------------------
+const state = { courses: [], course: null, note: null };
+
+const $ = id => document.getElementById(id);
+
+const CN = ['','一','二','三','四','五','六','七','八','九','十',
+            '十一','十二','十三','十四','十五','十六','十七','十八','十九','二十'];
+
+function shortLabel(note){
+  const kind = note.kind || '';
+  if(kind.includes('汇报')) return '汇报';
+  if(kind.includes('汇总') || kind.includes('考试')) return '汇总';
+  if(note.lectureNo && CN[note.lectureNo]) return CN[note.lectureNo];
+  // 没有讲次号：截一段标题
+  const t = note.title || note.file;
+  return t.length <= 4 ? t : t.slice(0,4);
+}
+
+function auxLabel(note){
+  const kind = note.kind || '';
+  if(kind.includes('汇报')) {
+    return note.lectureNo && CN[note.lectureNo] ? '第' + CN[note.lectureNo] + '讲' : '汇报';
+  }
+  if(kind.includes('汇总') || kind.includes('考试')) return '备考';
+  return '';
+}
+
+// ---------------------------------------------------------------------------
+// 渲染
+// ---------------------------------------------------------------------------
+function renderCourses(){
+  const ul = $('courses');
+  ul.innerHTML = '';
+  state.courses.forEach(c => {
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.innerHTML = '<span>'+esc(c.name)+'</span><span class="n">'+c.notes.length+'</span>';
+    b.setAttribute('aria-current', String(state.course && state.course.name === c.name));
+    b.addEventListener('click', () => selectCourse(c));
+    li.appendChild(b);
+    ul.appendChild(li);
+  });
+  $('courseCounts').textContent =
+    state.courses.length + ' 门课程，' +
+    state.courses.reduce((s,c)=>s+c.notes.length,0) + ' 篇笔记';
+}
+
+function renderRail(){
+  const rail = $('rail');
+  rail.innerHTML = '';
+  if(!state.course) return;
+  state.course.notes.forEach(n => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'tick';
+    b.setAttribute('aria-current', String(state.note && state.note.file === n.file));
+    b.title = n.title;
+    const aux = auxLabel(n);
+    b.innerHTML = '<span class="mark"></span>'
+      + '<span class="label">'+esc(shortLabel(n))+'</span>'
+      + (aux ? '<span class="aux">'+esc(aux)+'</span>' : '');
+    b.addEventListener('click', () => selectNote(n));
+    rail.appendChild(b);
+  });
+}
+
+function renderOutline(){
+  const box = $('outline');
+  box.innerHTML = '';
+  const hs = Array.from(document.querySelectorAll('#doc .body h2'));
+  if(!hs.length){
+    box.innerHTML = '<h2>本讲大纲</h2><p class="empty">这一讲没有分节</p>';
+    return;
+  }
+  hs.forEach((h, i) => {
+    if(!h.id) h.id = 'sec-' + i;
+  });
+  const title = document.createElement('h2');
+  title.textContent = '本讲大纲';
+  box.appendChild(title);
+
+  const ol = document.createElement('ol');
+  hs.forEach(h => {
+    const li = document.createElement('li');
+    const a = document.createElement('a');
+    a.href = '#' + h.id;
+    a.dataset.sec = h.id;
+
+    const raw = h.textContent.trim();
+    const m = raw.match(/^([一二三四五六七八九十]+|\d+)[、.]\s*(.*)$/);
+    const num = document.createElement('span');
+    num.className = 'num';
+    num.textContent = m ? m[1] : '';
+    const txt = document.createElement('span');
+    txt.className = 'txt';
+    txt.textContent = m ? m[2] : raw;
+
+    a.appendChild(num);
+    a.appendChild(txt);
+    a.addEventListener('click', (e) => {
+      e.preventDefault();
+      h.scrollIntoView({behavior:'smooth', block:'start'});
+      history.replaceState(null, '', location.pathname + location.search);
+    });
+    li.appendChild(a);
+    ol.appendChild(li);
+  });
+  box.appendChild(ol);
+
+  // 滚动时高亮当前小节
+  if(window.__spy) window.__spy.disconnect();
+  const links = Array.from(ol.querySelectorAll('a'));
+  window.__spy = new IntersectionObserver((entries) => {
+    entries.forEach(en => {
+      if(!en.isIntersecting) return;
+      links.forEach(a => a.classList.toggle('active', a.dataset.sec === en.target.id));
+    });
+  }, {rootMargin:'-10% 0px -70% 0px', threshold:0});
+  hs.forEach(h => window.__spy.observe(h));
+}
+
+async function selectCourse(c){
+  state.course = c; state.note = null;
+  $('courseName').textContent = c.name;
+  renderCourses(); renderRail();
+  $('doc').innerHTML = '<p class="loading">读取中…</p>';
+  if(c.notes.length) await selectNote(c.notes[0]);
+}
+
+function syncHash(){
+  if(!state.course) return;
+  const h = '#' + encodeURIComponent(state.course.name)
+          + (state.note ? '/' + encodeURIComponent(state.note.file) : '');
+  if(location.hash !== h) history.replaceState(null, '', h);
+}
+
+async function selectNote(n){
+  state.note = n;
+  renderRail();
+  syncHash();
+  $('doc').innerHTML = '<p class="loading">读取中…</p>';
+  try{
+    const r = await fetch('/api/note?course=' + encodeURIComponent(state.course.name)
+                        + '&file=' + encodeURIComponent(n.file));
+    const d = await r.json();
+    if(d.error) throw new Error(d.error);
+
+    const facts = [];
+    if(n.audioLen)          facts.push('<span>音频 <b>'+esc(n.audioLen)+'</b></span>');
+    if(n.transcribeTime)    facts.push('<span>转写 <b>'+esc(n.transcribeTime)+'</b></span>');
+    facts.push('<span><b>'+d.body.split('\n').length+'</b> 行</span>');
+
+    $('doc').innerHTML =
+      '<div class="doc-top">'
+      +   '<h2 class="doc-title">'+esc(d.title)+'</h2>'
+      +   '<div class="facts">'+facts.join('')+'</div>'
+      + '</div>'
+      + '<div class="body">'+mdToHtml(d.body)+'</div>';
+    renderOutline();
+    window.scrollTo({top:0, behavior:'instant'});
+  }catch(e){
+    $('doc').innerHTML = '<p class="empty err">读不到这篇笔记：'+esc(e.message)+'</p>';
+    renderOutline();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 处理新录音
+// ---------------------------------------------------------------------------
+let pollTimer = null;
+
+function fillCourseSelect(){
+  const sel = $('courseSel');
+  sel.innerHTML = '';
+  state.courses.forEach(c => {
+    const o = document.createElement('option');
+    o.value = c.id || c.name;
+    o.textContent = c.name + (c.id ? '' : '（未在 courses.yaml 注册）');
+    sel.appendChild(o);
+  });
+  // 默认选中当前正在看的课程
+  if(state.course){
+    const cur = state.courses.find(c => c.name === state.course.name);
+    if(cur) sel.value = cur.id || cur.name;
+  }
+}
+
+async function refreshCourses(){
+  const r = await fetch('/api/courses');
+  const d = await r.json();
+  state.courses = d.courses || [];
+  renderCourses();
+  if(!state.course && state.courses.length) return selectCourse(state.courses[0]);
+  // 更新当前课程的笔记列表（可能多了新的一讲）
+  const again = state.courses.find(c => c.name === state.course.name);
+  if(again){
+    const keep = state.note ? state.note.file : null;
+    state.course = again;
+    renderRail();
+    const target = again.notes.find(n => n.file === keep) || again.notes[again.notes.length-1];
+    if(target) selectNote(target);
+  }
+}
+
+function renderJob(j){
+  const box = $('jobBox');
+  box.hidden = false;
+  const pct = j.state === 'done' ? 100
+            : Math.round(((j.stepIndex || 0) + (j.state === 'running' ? 0.5 : 0)) / (j.stepTotal || 3) * 100);
+  const stateText = {queued:'排队中', running:'进行中', done:'完成', failed:'失败', cancelled:'已取消'}[j.state] || j.state;
+  // 笔记被 max_tokens 截断时状态仍是 done，但必须显式标出来，
+  // 否则用户会以为拿到的是完整笔记。
+  const partial = !!j.partial;
+  let html = '<div class="bar"><i style="width:'+Math.max(4,pct)+'%"></i></div>'
+    + '<dl>'
+    + '<dt>文件</dt><dd>'+esc(j.audio || '')+'</dd>'
+    + '<dt>课程</dt><dd>'+esc(j.courseName || '')+'</dd>'
+    + '<dt>状态</dt><dd>'+esc(stateText)+(partial ? '（部分）' : '')+'　'+esc(j.message || '')+'</dd>'
+    + '<dt>已用</dt><dd>'+(j.elapsedSec ? j.elapsedSec.toFixed(0)+' 秒' : '—')+'</dd>';
+  if(j.outputs && j.outputs.note){
+    html += '<dt>笔记</dt><dd>'+esc(j.outputs.note)+'</dd>';
+  }
+  if(j.logFile){
+    html += '<dt>日志</dt><dd>'+esc(j.logFile)+'</dd>';
+  }
+  html += '</dl>';
+  if(partial){
+    html += '<p class="err">⚠️ 输出被 max_tokens 截断：这篇笔记不完整。'
+          + '调大 max_tokens 后重跑可得到完整版本。</p>';
+  }
+  if(j.state === 'failed' && j.error){
+    html += '<p class="err">'+esc(j.error)+'</p>';
+  }
+  box.innerHTML = html;
+}
+
+function pollJob(id){
+  if(pollTimer) clearInterval(pollTimer);
+  const tick = async () => {
+    try{
+      const r = await fetch('/api/jobs/' + encodeURIComponent(id));
+      const j = await r.json();
+      if(j.error) throw new Error(j.error);
+      renderJob(j);
+      if(['done','failed','cancelled'].indexOf(j.state) >= 0){
+        clearInterval(pollTimer); pollTimer = null;
+        if(j.state === 'done') await refreshCourses();
+      }
+    }catch(e){
+      clearInterval(pollTimer); pollTimer = null;
+    }
+  };
+  tick();
+  pollTimer = setInterval(tick, 2000);
+}
+
+async function startProcess(){
+  const p = $('audioPath').value.trim();
+  const cid = $('courseSel').value;
+  const lang = $('langSel').value;
+  if(!p){ $('audioPath').focus(); return; }
+  const btn = $('startBtn');
+  btn.disabled = true;
+  try{
+    const payload = {path:p, courseId:cid};
+    if(lang) payload.language = lang;
+    const r = await fetch('/api/process', {
+      method:'POST',
+      headers: authHeaders({'Content-Type':'application/json'}),
+      body: JSON.stringify(payload)
+    });
+    const d = await r.json();
+    if(d.error) throw new Error(d.error);
+    pollJob(d.id);
+  }catch(e){
+    $('jobBox').hidden = false;
+    $('jobBox').innerHTML = '<p class="err">'+esc(e.message)+'</p>';
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+async function uploadFile(file){
+  const zone = $('dropZone');
+  zone.textContent = '上传中… ' + file.name;
+  try{
+    const r = await fetch('/api/upload', {
+      method:'POST',
+      headers: authHeaders({'X-Filename': encodeURIComponent(file.name)}),
+      body: file
+    });
+    const d = await r.json();
+    if(d.error) throw new Error(d.error);
+    $('audioPath').value = d.path;
+    zone.textContent = '已就位：' + file.name + '（' + Math.round(d.bytes/1048576) + ' MB）';
+  }catch(e){
+    zone.textContent = '上传失败：' + e.message;
+  }
+}
+
+async function createCourse(){
+  const id = $('newId').value.trim();
+  const name = $('newName').value.trim();
+  const lang = $('newLang').value;
+  const note = $('newCourseNote');
+  const btn = $('newCourseBtn');
+  if(!id || !name){ note.textContent = 'id 和课程名都要填'; return; }
+  btn.disabled = true;
+  try{
+    const r = await fetch('/api/courses', {
+      method:'POST',
+      headers: authHeaders({'Content-Type':'application/json'}),
+      body: JSON.stringify({id:id, name:name, dataDir:name, language:lang})
+    });
+    const d = await r.json();
+    if(d.error) throw new Error(d.error);
+    note.textContent = '已创建：' + d.name + '（' + d.id + '，语言 ' + d.language + '）。'
+                     + '目录：' + (d.created || []).join('、');
+    $('newId').value = ''; $('newName').value = '';
+    await refreshCourses();
+    fillCourseSelect();
+  }catch(e){
+    note.textContent = '创建失败：' + e.message;
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+function wireProcess(){
+  const toggle = $('toggleProcess');
+  toggle.addEventListener('click', () => {
+    const box = $('process');
+    box.hidden = !box.hidden;
+    toggle.classList.toggle('open', !box.hidden);
+    toggle.textContent = box.hidden ? '处理新录音' : '收起';
+    if(!box.hidden){ fillCourseSelect(); $('audioPath').focus(); }
+  });
+  $('startBtn').addEventListener('click', startProcess);
+  $('newCourseBtn').addEventListener('click', createCourse);
+  $('audioPath').addEventListener('keydown', e => {
+    if(e.key === 'Enter'){ e.preventDefault(); startProcess(); }
+  });
+
+  const zone = $('dropZone');
+  ['dragenter','dragover'].forEach(t => zone.addEventListener(t, e => {
+    e.preventDefault(); zone.classList.add('over');
+  }));
+  ['dragleave','dragend'].forEach(t => zone.addEventListener(t, e => {
+    zone.classList.remove('over');
+  }));
+  zone.addEventListener('drop', async e => {
+    e.preventDefault();
+    zone.classList.remove('over');
+    const f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if(f) await uploadFile(f);
+  });
+}
+
+// 键盘：上下切换讲次
+document.addEventListener('keydown', e => {
+  if(!state.course) return;
+  if(e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const idx = state.course.notes.findIndex(n => state.note && n.file === state.note.file);
+  if(idx < 0) return;
+  const next = e.key === 'ArrowRight' ? idx+1 : idx-1;
+  if(next >= 0 && next < state.course.notes.length){
+    e.preventDefault();
+    selectNote(state.course.notes[next]);
+  }
+});
+
+(async function boot(){
+  wireProcess();
+  try{
+    const r = await fetch('/api/courses');
+    const d = await r.json();
+    if(d.error) throw new Error(d.error);
+    state.courses = d.courses || [];
+    renderCourses();
+    if(!state.courses.length){
+      $('doc').innerHTML = '<p class="empty"><h3>还没有笔记</h3>把课堂录音丢进 inbox/，或者手工跑一次转写，笔记会出现在这里。</p>';
+      return;
+    }
+
+    // 深链接：#课程/文件名 → 直接打开那一讲
+    const m = decodeURIComponent(location.hash.replace(/^#/, '')).match(/^([^/]+)(?:\/(.+))?$/);
+    if(m){
+      const c = state.courses.find(x => x.name === m[1]);
+      if(c){
+        state.course = c;
+        $('courseName').textContent = c.name;
+        renderCourses(); renderRail();
+        const target = m[2] ? c.notes.find(n => n.file === m[2]) : null;
+        return selectNote(target || c.notes[0]);
+      }
+    }
+    await selectCourse(state.courses[0]);
+  }catch(e){
+    $('doc').innerHTML = '<p class="empty err">连不上服务：'+esc(e.message)+'</p>';
+  }
+})();
+
+window.addEventListener('hashchange', () => {
+  const m = decodeURIComponent(location.hash.replace(/^#/, '')).match(/^([^/]+)(?:\/(.+))?$/);
+  if(!m || !state.courses.length) return;
+  const c = state.courses.find(x => x.name === m[1]);
+  if(!c) return;
+  const target = m[2] ? c.notes.find(n => n.file === m[2]) : null;
+  if(state.course && state.course.name === c.name){
+    if(target) selectNote(target);
+  } else {
+    state.course = c;
+    $('courseName').textContent = c.name;
+    renderCourses(); renderRail();
+    selectNote(target || c.notes[0]);
+  }
+});
+</script>
+</body>
+</html>

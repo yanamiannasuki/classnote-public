@@ -1,0 +1,204 @@
+# classnote Web UI（v0.3）
+
+给 classnote 套的本地网页界面。**浏览只读；处理新录音会真的跑流水线。**
+
+## 怎么启动
+
+**前提**：同仓库里的核心项目 `classnote/` 已经有了可用的 Python 环境。
+
+首次使用先准备环境（只需一次）：
+
+```powershell
+cd classnote
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+> 只**浏览**已有笔记时，不装 faster-whisper 也能打开界面；
+> 要**处理新录音**（转写）就必须装 `requirements.txt`。
+
+启动界面：
+
+```powershell
+cd classnote-webui
+..\classnote\.venv\Scripts\python.exe server.py --root ..\classnote --port 8799 --open
+```
+
+也可以直接双击本目录下的 `启动笔记界面.cmd`，等价于上面这条命令。
+
+参数：`--port 9000`、`--root D:\别的\路径`、`--open`（启动后尝试打开浏览器）。
+
+> **为什么要经过 `.cmd`**（而不是从 Python 里直接拉起浏览器）：
+> 程序化打开浏览器在部分 Windows 环境下不可靠（浏览器返回错误码后立刻退出，
+> 页面根本没打开）；而 `.cmd` 里的 `start "" <url>` 走 Explorer 的 shell 关联，
+> 更稳定。
+>
+> 代价是双击 `.cmd` 可能弹一次「无法验证发布者」—— 那是系统对命令脚本的默认询问，
+> **跟代码签名无关**，接受即可。
+
+**已经在跑时再双击，只会打开浏览器**，不会起第二个实例。
+
+> 做法是先**探活**（GET `/api/courses` 看是不是 classnote），不能靠 bind 失败判断：
+> `http.server` 的 `allow_reuse_address=1` 在 **Windows 上允许两个进程绑同一端口**
+> （Linux 上只影响 TIME_WAIT），第二个实例会静默绑定成功却收不到连接，
+> 表现为"点了没反应"。
+
+运行日志（含浏览器打开结果）写在 `logs/last-run.log`。
+
+> 开发过程中踩过的坑都整理在 **[踩坑记录.md](踩坑记录.md)**。
+
+## 界面
+
+```
+┌──────────────┬────────────────────────────────────┬──────────────┐
+│ classnote    │ 示例课程（很长很长的课程名） [处理新录音] │ 本讲大纲      │
+│              │                                     │              │
+│ 课程         │ 一 二 三 四 [汇报] 五 [汇报] 六 …   │ 一 课程目标   │
+│  示例课程A  3│ ──────────────────────────────────  │    与结构…    │
+│  示例课程B  7│ 这是笔记正文的第一段内容示例。        │ 二 核心概念   │
+│  示例课程C  1│ 音频 2:14:12  转写 10:20  360 行     │    与推导…    │
+│  …           │                                     │ 三 …         │
+│              │ （正文，宋体，44em ≈ 748px 宽）       │              │
+└──────────────┴────────────────────────────────────┴──────────────┘
+```
+
+* **左**：课程 + 篇数
+* **中**：讲次刻度尺（讲次是真序列，所以用刻度；当前那讲用荧光笔标出）+ 正文
+* **右**：本讲大纲，滚动时高亮当前位置
+
+### 快捷键
+
+| 操作 | 效果 |
+|---|---|
+| `←` `→` | 翻讲次 |
+| 深链接 | `/#课程/文件名.md` 直接打开某一讲，可加书签 |
+
+## 处理新录音
+
+点右上角「处理新录音」，两种给文件的方式：
+
+1. **粘贴路径** —— 不复制文件，直接对原文件处理
+2. **拖进来** —— 先存到 `.cache/uploads/`，再处理
+
+### 语言
+
+下拉可选 `跟随课程 / 中文 / 自动 / 英文`。
+默认「跟随课程」：读 `courses.yaml` 里每门课的 `language` 字段
+（中英混排的课是 `auto`，因为里面插了英文材料；其余是 `zh`）。
+
+> 中英混排的课**必须用 auto**，否则英文段会被硬解成"看起来通顺但全是幻觉"的中文。
+
+### 五步流水线
+
+```
+probe → prepare → transcribe → clean → summarize
+```
+
+| 步 | 干什么 | 失败会怎样 |
+|---|---|---|
+| **probe** | `transcribe.py --probe` 量音量、时长、采样率 | 解析不出来就记"音量未知"，继续 |
+| **prepare** | 音量 **< −30 dB** 才调 `preprocess.py --loudnorm` | 归一化失败**退回原文件**继续 |
+| **transcribe** | faster-whisper，固定 `--vad off` | 失败即任务失败 |
+| **clean** | 删掉「请不吝点赞…明镜与点点」这类幻觉，三种格式同步 | — |
+| **summarize** | 调 API 整理成笔记 | 失败即任务失败 |
+
+**为什么自动做体检**：以前每份录音都要先手工 `--probe` 看一眼、判断要不要归一化。
+现在内化成第 0、1 步。实测一段 −41.6 dB 的音频：
+自动判定 → 归一化 → 转写 → 出笔记，五步全通。
+
+完成后页面会自动刷新左侧列表并跳到新笔记。
+
+> 费用：一次约 **¥0.1**（2 小时课，空闲时段减半）。
+> 日志：`<项目>\logs\webui-<job_id>.log`
+
+## 新建课程
+
+「处理新录音」面板下面有个折叠的「新建课程」，填 id / 课程名 / 语言即可。
+一次做完：建三个目录 → 复制课程提示词模板 → 往 `courses.yaml` 登记。
+
+**已存在的 id 会被拒绝**，不会覆盖任何东西。
+id 规则：小写字母开头，只用小写字母、数字、连字符，2–31 位。
+
+## 接口
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/` | 页面 |
+| GET | `/favicon.ico` | 图标（`icon.ico`） |
+| GET | `/api/courses` | 课程 + 笔记清单（含 id、讲次号、音频时长、转写耗时） |
+| GET | `/api/note?course=&file=` | 单篇笔记（YAML 头 + 正文） |
+| GET | `/api/jobs` | 最近任务 |
+| GET | `/api/jobs/<id>` | 单任务状态（17 个字段，含 `language` / `audioInfo`） |
+| POST | `/api/process` | 提交处理 `{path, courseId, language?}` |
+| POST | `/api/courses` | 新建课程 `{id, name, dataDir, language, category}` |
+| POST | `/api/upload` | 上传音频（body 是字节，文件名放 `X-Filename` 头） |
+| POST | `/api/jobs/<id>/cancel` | 取消 |
+
+> ⚠️ **测接口别用 PowerShell 5.1 的 `Invoke-WebRequest`** ——
+> 它会把 UTF-8 中文 body 编码坏，服务端收到非法 JSON 回 400，看起来像接口坏了。
+> 用 `curl.exe` 或不带中文的 body。
+
+## 图标与快捷方式
+
+桌面快捷方式 `classnote 笔记` → `启动笔记界面.cmd` → 图标取自
+`%APPDATA%\classnote\icon.ico`。
+
+图标是 `make_icon.py` 画的（墨色圆角方块 + 纸色内页 + 一道倾斜半透明的荧光笔），
+改了配色或形状就重跑它，会同时更新本地 `icon.ico` 和 APPDATA 里那份。
+
+### 两个踩过的坑
+
+1. **`.ico` 必须用 32 位 BMP 条目，不能用 PNG 压缩条目。**
+   这个 Pillow 版本 `save(format="ICO")` 会把各尺寸都写成 PNG（整个文件才 11 KB，
+   而 BMP 应该在 90 KB 以上），部分 Windows Shell 不认，快捷方式显示成空白页。
+   `make_icon.py` 里的 `write_ico_bmp()` 是自己写的 ICO 容器，确保每档都是 BMP。
+
+2. **图标文件要放短路径。**
+   同一个 `.ico`：
+   - `...\some\deep\nested\folder\structure\project\assets\classnote.ico`（92 字符）→ **空白页**
+   - `C:\Users\<你的用户名>\AppData\Roaming\classnote\icon.ico`（50 字符）→ **正常**
+
+   换用 .NET 生成的 ico 也一样，所以不是文件格式问题，是路径长度。
+   脚本会自动往 APPDATA 写一份供快捷方式使用。
+
+3. **改完图标要刷缓存**：`ie4uinit.exe -ClearIconCache`；
+   实在不生效就重启 explorer。
+
+## 实现上的决定
+
+1. **运行时零第三方依赖**。服务端只用标准库，前端一个 HTML 文件。和项目第二环"零依赖"一致。
+   （**开发侧不算**：生成 PPT 要 `python-pptx` + `Pillow`，生成图标要 `Pillow`，
+   测试要 `pytest`；前端行为测试用 Node 自带的 `node:test`，不需要 npm 装包。
+   这些都在项目根的 `requirements-dev.txt` 里。）
+2. **防目录穿越**。`read_note` 只接受 `data/<课程>/notes/<纯文件名>.md`，含 `/` `\` `..` 一律 400。
+3. **Markdown 自己渲染**。约 120 行的极简渲染器，支持标题/段落/列表/引用/表格/代码。
+4. **字体**：正文宋体系，界面黑体系。刻意避开"默认全用无衬线"。
+5. **讲次排序**：解析 YAML 的 `讲次` 或文件名里的中文数字，汇报分析归到所属讲次之后。
+6. **归一化文件保留原文件名**（只换目录）。因为 `transcribe.py` 用输入文件 stem 给产物命名，
+   加了 `_norm` 后缀会让产物名和预期对不上，转写会被误判"缺少产物"。
+7. **上传不走 multipart**：文件字节直接进 body，文件名放自定义头，省掉一个 multipart 解析器。
+8. **子进程输出走文件重定向，不用管道**（本环境对匿名管道有限制），且设 `PYTHONIOENCODING=utf-8`
+   （脚本会打印 emoji，GBK 会崩）。
+9. **启动器 `.cmd` 纯 ASCII**。cmd.exe 用控制台代码页解析批处理，
+   UTF-8 中文会把引号和变量吃掉导致脚本崩掉；中文提示交给 Python 打印。
+
+## 文件
+
+```
+classnote-webui/
+├── server.py            HTTP 服务 + 数据读取 + 新建课程
+├── jobs.py              后台任务：probe/prepare/transcribe/clean/summarize
+├── index.html           单文件前端
+├── make_icon.py         生成图标（改了配色/形状后重跑）
+├── icon.ico             快捷方式图标（16–256 七档）
+├── favicon.png          网页 favicon
+├── 启动笔记界面.cmd      桌面快捷方式指向它
+└── README.md
+```
+
+## 还没做
+
+- [ ] 跨课程搜索
+- [ ] 转写稿与笔记左右对照（srt 有时间戳，能联动）
+- [ ] 深色模式
+- [ ] 任务队列限流（现在能连投多个，但 GPU 只有一个，实际会排队打架）

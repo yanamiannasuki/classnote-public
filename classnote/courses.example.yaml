@@ -1,0 +1,78 @@
+# =====================================================================
+# courses.example.yaml —— 课程注册表【模板，全部为虚构示例】
+# =====================================================================
+#
+# 使用方法：
+#   1. 复制本文件为 courses.yaml（同目录）
+#        copy courses.example.yaml courses.yaml
+#   2. 按你自己的课表修改下面的课程列表
+#   3. 每门课建一个提示词文件 prompts/courses/<你的id>.md
+#      （从 prompts/courses/_template.md 复制后修改）
+#
+# ★ 为什么 courses.yaml 不在仓库里：
+#   它等于你的课表，属于个人信息。下面是虚构示例，可以随便改。
+#
+# ★ 数据目录（第一次运行时自动创建，不用手工建）：
+#     data/<data_dir>/notes/        笔记，最终产物
+#     transcripts/<data_dir>/       逐字稿，中间产物
+#
+# ---------------------------------------------------------------------
+# 字段说明
+# ---------------------------------------------------------------------
+#   id          课程短标识，命令行 --course 用它。只用小写字母、数字、连字符
+#   data_dir    数据目录名，可用中文（便于辨认）。省略时等于 id
+#   name        课程全称（显示用）
+#   category    school  = 校内课（必修/选修）
+#               outside = 校外课（课外班、考证、竞赛辅导等）
+#   prompt      课程专属提示词文件，相对项目根
+#               ⚠️ 首次运行前请先创建（从 _template.md 复制）：
+#                   copy prompts\courses\_template.md prompts\courses\demo-2.md
+#               没创建也不会崩 —— 程序会追加一行「课程包缺失」的警告后继续跑，
+#               只是那门课享受不到专属提示词（通用规则仍然生效）。
+#   language    第一环转写语言：
+#                 zh   = 强制中文（默认，最快最准）
+#                 auto = 逐段自动检测（中英混排的课必须用这个）
+#   aliases     文件名别名。收件箱监听会按这些词从文件名识别课程
+#   note        备注，只给人看，程序不读
+# =====================================================================
+
+# ---- 全局默认值（课程未指定时使用）----
+defaults:
+  whisper_model: large-v3          # 本地目录 models/faster-whisper-large-v3
+  compute_type: int8_float16       # GPU 量化精度（显存小可改 int8）
+  device: cuda                     # cuda 或 cpu（没显卡就写 cpu）
+  language: zh
+  summary_model: deepseek-flash    # 第二环使用的 LLM
+  output: md
+
+# ---- 课程列表 ----
+#
+# ★ 以下三门课**完全是虚构的**，仅用于演示字段写法。
+#   请整体替换成你自己的课程。
+courses:
+
+  # 校内课：纯中文讲授
+  - id: demo-1
+    data_dir: 示例课程一
+    name: 示例课程（中文讲授）
+    category: school
+    prompt: prompts/courses/demo-1.md
+    language: zh
+
+  # 校内课：中英混排，必须自动检测语言
+  - id: demo-2
+    data_dir: 示例课程二
+    name: 示例课程（中英混排）
+    category: school
+    prompt: prompts/courses/demo-2.md
+    language: auto
+
+  # 校外课：用 aliases 从文件名认课程
+  - id: outside-1
+    data_dir: 课外班示例
+    name: 课外班示例课程
+    category: outside
+    prompt: prompts/courses/outside-1.md
+    language: zh
+    aliases: ["课外班", "兴趣班"]
+    note: 这一条只是演示 outside 分类和 aliases 的写法

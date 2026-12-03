@@ -1,0 +1,65 @@
+# =====================================================================
+# classnote/.gitignore —— 核心流水线
+# =====================================================================
+# 原则：个人数据、个人配置、运行产物、模型一律不进版本库。
+# 目录级忽略用 `xxx/` —— 不能只忽略文件，否则空目录和课程目录结构会泄露。
+# =====================================================================
+
+# ---- 个人数据与配置（绝不能进版本库）----
+data/
+transcripts/
+audio/
+output/
+logs/
+.cache/
+models/
+
+# inbox 只保留占位文件
+inbox/*
+!inbox/.gitkeep
+
+# 密钥与个人配置
+.env
+.env.*
+!.env.example
+courses.yaml
+pricing.json
+
+# 其他可能存在的密钥文件
+*.key
+secrets.*
+
+# 个人开发日志 / 操作记录（开发期文件，不公开）
+notes.md
+escalation-log.md
+
+# 课程专属提示词：只公开模板
+prompts/courses/*.md
+!prompts/courses/_template.md
+
+# 本机个人禁词表（只留在本机，绝不公开）
+tests/forbidden.local.txt
+*.local.txt
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# ---- 测试产物 ----
+pytest-of-*/
+pytest-cache-files-*/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store

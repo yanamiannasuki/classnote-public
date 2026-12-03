@@ -1,0 +1,64 @@
+# =====================================================================
+# .gitattributes —— 统一换行符与文本处理
+# ---------------------------------------------------------------------
+# 为什么需要它：
+#   Windows 的 Git 默认开启 core.autocrlf，会把仓库里的 LF 换成 CRLF。
+#   本项目已有 .ps1/.py/.md 混用，若不统一，换机器或多人协作时
+#   "每一行都变成改动"，git diff 完全失去可读性。
+#
+# 策略：仓库内统一存 LF；检出到 Windows 时，脚本类文件用 CRLF。
+# =====================================================================
+
+# 默认：让 Git 自动判断文本/二进制，并统一在仓库内使用 LF
+* text=auto eol=lf
+
+# ---- 明确指定为文本的文件类型 ----
+*.py    text eol=lf
+*.md    text eol=lf
+*.json  text eol=lf
+*.txt   text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.toml  text eol=lf
+*.ini   text eol=lf
+*.cfg   text eol=lf
+
+# ---- PowerShell 脚本：仓库内存 LF，但 Windows 检出用 CRLF ----
+# （部分旧版 PowerShell 对纯 LF 的 .ps1 处理不佳）
+*.ps1   text eol=crlf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+
+# ---- 以下一律视为二进制，不做任何换行转换 ----
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.pdf   binary
+*.zip   binary
+*.7z    binary
+*.gz    binary
+*.tar   binary
+*.exe   binary
+*.dll   binary
+
+# ---- 模型权重（虽已被 .gitignore 排除，这里再明确一次以防误加）----
+*.pt         binary
+*.pth        binary
+*.bin        binary
+*.safetensors binary
+*.gguf       binary
+*.onnx       binary
+
+# ---- 音频/视频 ----
+*.m4a  binary
+*.mp3  binary
+*.wav  binary
+*.flac binary
+*.aac  binary
+*.mp4  binary
+*.mkv  binary
+
+# ---- 语言统计：GitHub 上把这些视为文档而非代码 ----
+*.md   linguist-documentation

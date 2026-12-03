@@ -1,0 +1,80 @@
+# =====================================================================
+# requirements.txt —— 课堂录音转笔记流水线
+# =====================================================================
+#
+# ★ 重要：本项目分两环，依赖需求完全不同
+#
+#   第一环（转写：transcribe.py 等）  →  需要下面的依赖（较重）
+#   第二环（笔记：summarize.py）      →  ★ **零第三方依赖**
+#
+#   第二环只用 Python 标准库（urllib / json / io），不装任何包就能跑。
+#   所以只想"把已有逐字稿整理成笔记"的用户，**不必装本文件**。
+#
+# 安装：
+#     python -m venv .venv
+#     .venv\Scripts\activate
+#     pip install -r requirements.txt
+#
+# ---------------------------------------------------------------------
+# 版本说明：以下版本为 2026-10 在开发环境（Python 3.14.7 / Windows x64）
+# 实测可用的组合。ctranslate2 提供了 cp314 轮子，因此 Python 3.14 可用。
+# ---------------------------------------------------------------------
+
+# ---- 转写引擎（含其全部依赖，由 faster-whisper 自动解析）----
+faster-whisper==1.2.1
+
+# ---- 显式列出关键传递依赖（便于版本管理与排查）----
+# ctranslate2 : Whisper 的推理后端；4.8.3 起提供 cp314 win_amd64 轮子
+ctranslate2==4.8.3
+# av          : PyAV，音频解码。★ 注意：faster-whisper 用它代替 FFmpeg，
+#               因此**不需要在系统安装 FFmpeg**
+av==19.0.1
+# numpy       : 数值运算（VAD、音频处理直接用到）
+numpy==2.5.4
+# onnxruntime : Silero VAD 的运行时
+onnxruntime==1.31.0
+# tokenizers  : Whisper 分词器
+tokenizers==0.23.3
+# huggingface_hub : 从 HuggingFace 拉取模型（本项目用 hf-mirror.com）
+huggingface_hub==2.2.0
+
+# =====================================================================
+# ⚠️ GPU 依赖需要额外处理（pip 装不到，见下）
+# =====================================================================
+#
+# ctranslate2 在 Windows 上做 GPU 推理需要：
+#     1. cuBLAS for CUDA 12
+#     2. cuDNN 9 for CUDA 12
+#
+# ★ ctranslate2 的 wheel **自带 cudnn64_9.dll**，但**不含 cuBLAS**。
+#   因此必须另行提供 cuBLAS，否则运行时报：
+#       RuntimeError: Library cublas64_12.dll is not found or cannot be loaded
+#
+# 【获取方式一：复用已有的 PyTorch（若你已装 CUDA 版，最省事）】
+#   若机器上已装 CUDA 版 PyTorch，它自带完整的 cuBLAS + cuDNN：
+#       torch\lib\cublas64_12.dll
+#       torch\lib\cublasLt64_12.dll
+#       torch\lib\cudnn64_9.dll
+#   只需把它们放进 ctranslate2 包目录即可。本项目已提供脚本：
+#       python src/setup_cuda_dlls.py
+#
+#   注意：PyTorch 本身**不是**本项目的依赖，仅作为 CUDA 库的来源。
+#   开发时使用的 PyTorch 版本供参考：torch 2.11.0+cu128
+#
+# 【获取方式二：从 NVIDIA 官方渠道装 CUDA 12 的 cuBLAS / cuDNN 9】
+#   然后把对应 DLL 放到 ctranslate2 包目录，或加入 PATH。
+#   （官方文档：faster-whisper 要求 cuBLAS for CUDA 12 + cuDNN 9 for CUDA 12）
+#
+# 【获取方式三：只用 CPU】
+#   完全跳过上面两步，转写时加 --device cpu。
+#   速度会慢很多（无 GPU 加速），但结果正确。
+#
+# =====================================================================
+# 环境要求
+# =====================================================================
+#   Python  : 3.10 ~ 3.14（实测 3.14.7 可用）
+#   系统    : Windows x64（其他平台理论可用，但本项目脚本按 Windows 适配）
+#   显卡    : NVIDIA GPU（可选；无显卡则用 --device cpu）
+#   Node.js : 不需要（仅安装 DSH 插件时才需要）
+#   FFmpeg  : ★ 转写**不需要**（av/PyAV 已内置解码）
+#             但 src/preprocess.py（音频预处理）需要系统 FFmpeg
