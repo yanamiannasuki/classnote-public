@@ -28,7 +28,7 @@ faster-whisper==1.2.1
 ctranslate2==4.8.3
 # av          : PyAV，音频解码。★ 注意：faster-whisper 用它代替 FFmpeg，
 #               因此**不需要在系统安装 FFmpeg**
-av==19.0.1
+av==19.0.2
 # numpy       : 数值运算（VAD、音频处理直接用到）
 numpy==2.5.4
 # onnxruntime : Silero VAD 的运行时
