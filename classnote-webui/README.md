@@ -19,31 +19,20 @@ python -m venv .venv
 
 启动界面：
 
+**推荐：**双击本目录下的 `Launch-Classnote.vbs`。它会静默调用 `Launch-Classnote.ps1`，不弹出终端；要求先按上文准备好 Python 环境。服务就绪后会自动打开浏览器。
+
+也可以直接双击 `启动笔记界面.cmd`，或执行下面的命令：
+
 ```powershell
 cd classnote-webui
 ..\classnote\.venv\Scripts\python.exe server.py --root ..\classnote --port 8799 --open
 ```
 
-也可以直接双击本目录下的 `启动笔记界面.cmd`，等价于上面这条命令。
-
 参数：`--port 9000`、`--root D:\别的\路径`、`--open`（启动后尝试打开浏览器）。
 
-> **为什么要经过 `.cmd`**（而不是从 Python 里直接拉起浏览器）：
-> 程序化打开浏览器在部分 Windows 环境下不可靠（浏览器返回错误码后立刻退出，
-> 页面根本没打开）；而 `.cmd` 里的 `start "" <url>` 走 Explorer 的 shell 关联，
-> 更稳定。
->
-> 代价是双击 `.cmd` 可能弹一次「无法验证发布者」—— 那是系统对命令脚本的默认询问，
-> **跟代码签名无关**，接受即可。
+**已经在跑时再双击，只会打开浏览器**，不会起第二个实例。启动器先探活（GET `/api/courses` 检查服务），避免 Windows 下同一端口可能被多个进程绑定时误启动第二个实例。
 
-**已经在跑时再双击，只会打开浏览器**，不会起第二个实例。
-
-> 做法是先**探活**（GET `/api/courses` 看是不是 classnote），不能靠 bind 失败判断：
-> `http.server` 的 `allow_reuse_address=1` 在 **Windows 上允许两个进程绑同一端口**
-> （Linux 上只影响 TIME_WAIT），第二个实例会静默绑定成功却收不到连接，
-> 表现为"点了没反应"。
-
-运行日志（含浏览器打开结果）写在 `logs/last-run.log`。
+启动器输出日志写在 `classnote/logs/webui-launcher.out.log` 和 `classnote/logs/webui-launcher.err.log`。
 
 > 开发过程中踩过的坑都整理在 **[踩坑记录.md](踩坑记录.md)**。
 
@@ -140,7 +129,7 @@ id 规则：小写字母开头，只用小写字母、数字、连字符，2–3
 
 ## 图标与快捷方式
 
-桌面快捷方式 `classnote 笔记` → `启动笔记界面.cmd` → 图标取自
+需要桌面快捷方式时，可将目标设为 `%SystemRoot%\System32\wscript.exe`，参数为 `//B //Nologo "<本目录>\Launch-Classnote.vbs"`；原 `.cmd` 保留作备用。图标取自
 `%APPDATA%\classnote\icon.ico`。
 
 图标是 `make_icon.py` 画的（墨色圆角方块 + 纸色内页 + 一道倾斜半透明的荧光笔），
@@ -179,8 +168,8 @@ id 规则：小写字母开头，只用小写字母、数字、连字符，2–3
 7. **上传不走 multipart**：文件字节直接进 body，文件名放自定义头，省掉一个 multipart 解析器。
 8. **子进程输出走文件重定向，不用管道**（本环境对匿名管道有限制），且设 `PYTHONIOENCODING=utf-8`
    （脚本会打印 emoji，GBK 会崩）。
-9. **启动器 `.cmd` 纯 ASCII**。cmd.exe 用控制台代码页解析批处理，
-   UTF-8 中文会把引号和变量吃掉导致脚本崩掉；中文提示交给 Python 打印。
+9. **启动器 `.cmd` 纯 ASCII**。cmd.exe 用控制台代码页解析批处理，UTF-8 中文会把引号和变量吃掉导致脚本崩掉；中文提示交给 Python 打印。
+10. **启动器 `.vbs` 也保持 ASCII 且不带 BOM**。Windows Script Host 会把 UTF-8 BOM 当成非法字符，在脚本第一行直接退出。
 
 ## 文件
 
@@ -192,7 +181,9 @@ classnote-webui/
 ├── make_icon.py         生成图标（改了配色/形状后重跑）
 ├── icon.ico             快捷方式图标（16–256 七档）
 ├── favicon.png          网页 favicon
-├── 启动笔记界面.cmd      桌面快捷方式指向它
+├── Launch-Classnote.vbs  无控制台启动器入口
+├── Launch-Classnote.ps1  服务探活与后台启动
+├── 启动笔记界面.cmd      控制台备用启动器
 └── README.md
 ```
 
