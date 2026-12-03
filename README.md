@@ -113,7 +113,7 @@ cd ..\classnote-webui
 ..\classnote\.venv\Scripts\python.exe -m pytest
 
 # 前端 Markdown 安全行为（需要 Node，可选）
-node --test tests/markdown-security.test.mjs
+node --test classnote-webui/tests/markdown-security.test.mjs
 ```
 
 测试全部使用 mock / 临时目录：**不调用真实 API、不跑真实 GPU 转写、不产生费用**。
@@ -126,4 +126,4 @@ node --test tests/markdown-security.test.mjs
 
 ## 许可
 
-待定。
+本项目以 **MIT License** 授权，全文见根目录 [`LICENSE`](LICENSE)。
