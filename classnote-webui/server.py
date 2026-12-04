@@ -40,6 +40,8 @@
     GET  /api/note?course=&file=       单篇笔记（YAML 头 + 正文）
     GET  /api/jobs                     最近任务
     GET  /api/jobs/<id>                单个任务状态
+    GET  /api/jobs/<id>/log            对应任务技术日志（最多返回末尾 512 KiB）
+    GET  /api/jobs/<id>/export         下载任务结果 ZIP（不含原音频/日志）
     POST /api/process                  提交处理任务（要令牌）
     POST /api/upload                   上传音频（要令牌）
     POST /api/courses                  新建课程（要令牌）
@@ -69,6 +71,7 @@ import urllib.parse
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1360,6 +1363,81 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/jobs/"):
                 tail = path[len("/api/jobs/"):].strip("/").split("/")
                 jid = tail[0]
+                root_abs = os.path.realpath(self.root)
+                if len(tail) == 2 and tail[1] == "log":
+                    job = _jobs().status(jid)
+                    target = os.path.realpath(os.path.join(root_abs, job.get("logFile") or ""))
+                    try:
+                        inside_root = os.path.commonpath([root_abs, target]) == root_abs
+                    except ValueError:
+                        inside_root = False
+                    if not inside_root:
+                        return self._error("任务日志路径无效", 400)
+                    if not os.path.isfile(target):
+                        return self._error("任务日志不存在或已清理", 404)
+                    with open(target, "rb") as fh:
+                        fh.seek(max(0, os.path.getsize(target) - 512 * 1024))
+                        content = fh.read(512 * 1024).decode("utf-8", "replace")
+                    body = content.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if len(tail) == 2 and tail[1] == "export":
+                    job = _jobs().status(jid)
+                    allowed = {"note": "笔记.md", "transcript": "转写稿.txt",
+                               "srt": "字幕.srt", "json": "时间戳.json",
+                               "summary": "AI总结.md"}
+                    included = []
+                    with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024,
+                                                       mode="w+b") as archive:
+                        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+                            for key, label in allowed.items():
+                                rel = (job.get("outputs") or {}).get(key)
+                                if not rel:
+                                    continue
+                                target = os.path.realpath(os.path.join(root_abs, rel))
+                                try:
+                                    inside_root = os.path.commonpath([root_abs, target]) == root_abs
+                                except ValueError:
+                                    inside_root = False
+                                if not inside_root or not os.path.isfile(target):
+                                    continue
+                                bundle.write(target, "结果/" + label)
+                                included.append(label)
+                            if not included:
+                                return self._error("任务还没有可导出的结果", 409)
+                            manifest = {"taskId": job["id"], "state": job["state"],
+                                        "audioName": job.get("audio", ""),
+                                        "course": job.get("courseName", ""),
+                                        "model": job.get("model", ""),
+                                        "language": job.get("language", ""),
+                                        "files": included,
+                                        "note": "为保护隐私，导出包不包含原始音频或技术日志。"}
+                            bundle.writestr("任务信息.json", json.dumps(
+                                manifest, ensure_ascii=False, indent=2))
+                        archive.seek(0, os.SEEK_END)
+                        size = archive.tell()
+                        archive.seek(0)
+                        filename = urllib.parse.quote("classnote-任务-%s.zip" % jid)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Length", str(size))
+                        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''%s" % filename)
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        try:
+                            while True:
+                                block = archive.read(1024 * 1024)
+                                if not block:
+                                    break
+                                self.wfile.write(block)
+                        except (BrokenPipeError, ConnectionResetError):
+                            pass
+                    return
                 if len(tail) == 2 and tail[1] == "download":
                     kind = (query.get("file") or [""])[0]
                     job = _jobs().status(jid)

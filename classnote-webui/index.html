@@ -1164,8 +1164,26 @@ function renderJob(j){
   }
   if(j.state === 'failed' && j.error){
     html += '<p class="err">'+esc(j.error)+'</p>';
+    const hint = explainTaskError(j.error);
+    if(hint) html += '<p class="api-setting-note">建议：'+esc(hint)+'</p>';
   }
+  if(j.logFile) html += '<p><a target="_blank" rel="noopener" href="/api/jobs/'+encodeURIComponent(j.id)+'/log">查看技术日志</a></p>';
+  if(j.state === 'done' && Object.keys(j.outputs||{}).length)
+    html += '<p><a href="/api/jobs/'+encodeURIComponent(j.id)+'/export">导出结果包（不含原音频）</a></p>';
   box.innerHTML = html;
+}
+
+function explainTaskError(message){
+  const e=String(message||'').toLowerCase();
+  if(e.includes('磁盘空间不足') || e.includes('disk space')) return '释放项目所在磁盘空间后重试；技术日志中会保留本次检查到的空间信息。';
+  if(e.includes('尚未完整下载') || e.includes('model.bin')) return '在左侧模型列表按命令下载所选 Whisper 模型，确认显示“已下载”后再重试。';
+  if(e.includes('winerror 32') || e.includes('winerror 5') || e.includes('being used by another process')) return '关闭正在占用音频或输出文件的播放器、同步软件或资源管理器预览窗格，然后重试。';
+  if(e.includes('ffmpeg') || e.includes('ffprobe')) return '检查 FFmpeg 是否已安装并能在终端运行；也可按 README 设置 FFMPEG_DIR。';
+  if(e.includes('401') || e.includes('invalid api key') || e.includes('authentication')) return '检查 AI 设置中的 API Key 是否正确、是否仍有效；纯转写任务可关闭 AI 总结后重试。';
+  if(e.includes('402') || e.includes('insufficient balance') || e.includes('余额')) return '检查 DeepSeek 账户余额或用量限制；也可以关闭 AI 总结后重新处理。';
+  if(e.includes('429') || e.includes('rate limit')) return '服务端暂时限流，等待一会儿后重试；技术日志可帮助区分账户限额和瞬时限流。';
+  if(e.includes('cuda') || e.includes('cudnn') || e.includes('gpu')) return '确认 courses.yaml 的 defaults.device 与本机硬件匹配；没有 NVIDIA GPU 时改为 cpu。';
+  return '';
 }
 
 function pollJob(id){
@@ -1298,9 +1316,13 @@ function renderStandalone(jobs){
     if(['queued','running'].includes(j.state)) actions+='<button type="button" data-action="cancel">取消</button>';
     if(['failed','interrupted'].includes(j.state)) actions+='<button type="button" data-action="retry">重试</button>';
     if(['done','failed','cancelled','interrupted'].includes(j.state)) actions+='<button type="button" data-action="delete">删除</button>';
+    if(j.logFile) actions+='<a target="_blank" rel="noopener" href="/api/jobs/'+encodeURIComponent(j.id)+'/log">查看技术日志</a>';
+    if(j.state==='done' && Object.keys(j.outputs||{}).length) actions+='<a href="/api/jobs/'+encodeURIComponent(j.id)+'/export">导出结果包（不含原音频）</a>';
+    const hint=j.error?explainTaskError(j.error):'';
     return '<div class="standalone-task" data-job="'+escAttr(j.id)+'"><strong>'+esc(j.audio)+'</strong>　'+esc(j.state)+'　'+esc(j.message||'')
       +'<div class="bar"><i style="width:'+pct+'%"></i></div><small>模型 '+esc(j.model||'项目默认')+' · 约 '+days+' 天后自动清理'+(j.aiSummary?' · 已启用 AI 总结':' · 仅转写')+'</small>'
       +(j.error?'<p class="err">'+esc(j.error)+'</p>':'')
+      +(hint?'<p class="api-setting-note">建议：'+esc(hint)+'</p>':'')
       +'<div class="task-actions">'+downloads+actions+'</div></div>';
   }).join('');
   box.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>standaloneAction(b.closest('[data-job]').dataset.job,b.dataset.action)));
