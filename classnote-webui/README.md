@@ -100,6 +100,12 @@ probe → prepare → transcribe → clean → summarize
 > 费用：一次约 **¥0.1**（2 小时课，空闲时段减半）。
 > 日志：`<项目>\logs\webui-<job_id>.log`
 
+### 单录音处理
+
+页面顶部的「单录音处理」区域可独立处理一段录音，不需要选择课程，也不会写入课程笔记目录。任务归档在项目根目录 `.cache/standalone/<任务 ID>/`，包括原音频、转写稿、可选的 AI 总结和任务日志。任务从创建起保留 30 天，服务启动时自动清理；页面显示剩余天数，也可提前删除。
+
+AI 总结默认关闭。启用后会将转写文本发送到 DeepSeek，可能产生 API 费用；不开启时仍会生成 TXT、SRT、JSON 转写稿。单录音任务支持查看进度、下载产物、取消、失败后重试和删除。
+
 ## 新建课程
 
 「处理新录音」面板下面有个折叠的「新建课程」，填 id / 课程名 / 语言即可。
@@ -122,6 +128,11 @@ id 规则：小写字母开头，只用小写字母、数字、连字符，2–3
 | POST | `/api/courses` | 新建课程 `{id, name, dataDir, language, category}` |
 | POST | `/api/upload` | 上传音频（body 是字节，文件名放 `X-Filename` 头） |
 | POST | `/api/jobs/<id>/cancel` | 取消 |
+| GET | `/api/standalone` | 独立录音任务清单 |
+| POST | `/api/standalone` | 提交独立录音 `{path, language, aiSummary}` |
+| GET | `/api/jobs/<id>/download?file=transcript` | 下载任务产物（仅允许任务登记的文件类型） |
+| POST | `/api/jobs/<id>/retry` | 重试失败/中断任务 |
+| POST | `/api/jobs/<id>/delete` | 删除已结束的独立任务及归档 |
 
 > ⚠️ **测接口别用 PowerShell 5.1 的 `Invoke-WebRequest`** ——
 > 它会把 UTF-8 中文 body 编码坏，服务端收到非法 JSON 回 400，看起来像接口坏了。

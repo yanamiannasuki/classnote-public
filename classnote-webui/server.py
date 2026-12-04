@@ -951,8 +951,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(note)
             if path == "/api/jobs":
                 return self._json({"jobs": _jobs().list_jobs(20)})
+            if path == "/api/standalone":
+                _jobs().cleanup_expired(self.root)
+                jobs = _jobs().list_jobs(200)
+                return self._json({"jobs": [j for j in jobs if j.get("kind") == "standalone"]})
             if path.startswith("/api/jobs/"):
-                jid = path[len("/api/jobs/"):].strip("/")
+                tail = path[len("/api/jobs/"):].strip("/").split("/")
+                jid = tail[0]
+                if len(tail) == 2 and tail[1] == "download":
+                    kind = (query.get("file") or [""])[0]
+                    job = _jobs().status(jid)
+                    allowed = {"audio": (job.get("downloads") or {}).get("audio"),
+                               **job.get("outputs", {})}
+                    rel = allowed.get(kind)
+                    if not rel:
+                        return self._error("这个任务没有该下载文件", 404)
+                    target = os.path.abspath(os.path.join(self.root, rel))
+                    if os.path.commonpath([self.root, target]) != os.path.abspath(self.root):
+                        return self._error("下载路径无效", 400)
+                    return self._serve_download(target)
                 return self._json(_jobs().status(jid))
 
             if path in ("/favicon.ico", "/icon.ico"):
@@ -1019,6 +1036,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(str(exc), 429)
                 return self._json({"id": job_id}, 202)
 
+            if path == "/api/standalone":
+                audio = (payload.get("path") or "").strip().strip('"')
+                if not audio:
+                    return self._error("请先选择或上传录音")
+                try:
+                    job_id = _jobs().submit_standalone(
+                        self.root, audio,
+                        language=payload.get("language") or "auto",
+                        ai_summary=bool(payload.get("aiSummary", False)))
+                except _jobs().JobQueueFull as exc:
+                    return self._error(str(exc), 429)
+                return self._json({"id": job_id}, 202)
+
             if path == "/api/courses":
                 info = add_course(
                     self.root,
@@ -1033,6 +1063,19 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):
                 jid = path[len("/api/jobs/"):-len("/cancel")].strip("/")
                 return self._json({"cancelled": bool(_jobs().cancel(jid))})
+
+            if path.startswith("/api/jobs/") and path.endswith("/retry"):
+                jid = path[len("/api/jobs/"):-len("/retry")].strip("/")
+                new_id = _jobs().retry_job(jid)
+                if not new_id:
+                    return self._error("只有失败或中断的任务可以重试", 409)
+                return self._json({"id": new_id}, 202)
+
+            if path.startswith("/api/jobs/") and path.endswith("/delete"):
+                jid = path[len("/api/jobs/"):-len("/delete")].strip("/")
+                if not _jobs().delete_job(jid):
+                    return self._error("任务正在运行，或不是可删除的独立录音任务", 409)
+                return self._json({"deleted": True})
 
             return self._error("没有这个地址: %s" % path, 404)
         except FileNotFoundError as exc:
@@ -1149,6 +1192,29 @@ class Handler(BaseHTTPRequestHandler):
         with open(path, "rb") as fh:
             data = fh.read()
         self._send(200, data, CONTENT_TYPES.get(ext, "application/octet-stream"))
+
+    def _serve_download(self, path):
+        """流式下载任务产物，避免大录音一次性读入内存。"""
+        if not os.path.isfile(path):
+            return self._error("文件已不存在或已清理", 404)
+        size = os.path.getsize(path)
+        name = os.path.basename(path)
+        quoted = urllib.parse.quote(name)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''%s" % quoted)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            with open(path, "rb") as fh:
+                while True:
+                    block = fh.read(1024 * 1024)
+                    if not block:
+                        break
+                    self.wfile.write(block)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 def sniff_audio_container(path):
@@ -1441,6 +1507,7 @@ def main(argv=None):
     # 历史里 running/queued 的任务会被标成 interrupted（**不会自动重跑**）。
     try:
         _jobs().init(root)
+        _jobs().cleanup_expired(root)
     except Exception as exc:                        # noqa: BLE001
         print("⚠️  任务系统初始化失败（界面浏览仍可用）：%s" % exc)
 

@@ -43,6 +43,7 @@ classnote-webui 的 server.py 目前只能只读浏览已有笔记；本模块�
   整个任务失败；真正会让任务失败的是转写/整理。
 """
 import datetime
+import shutil
 import io
 import json
 import os
@@ -122,6 +123,7 @@ TERMINAL_STATES = (STATE_DONE, STATE_FAILED, STATE_CANCELLED)
 # ★ 绝不能静默重跑：GPU 转写和付费 API 都不便宜，重启自动重跑会烧钱，
 #   而且用户可能已经手动处理过了。
 STATE_INTERRUPTED = "interrupted"
+RETENTION_DAYS = 30
 
 # 内存中最多保留的任务数；超出时优先丢弃最旧的已结束任务
 MAX_JOBS = 50
@@ -834,6 +836,10 @@ def _snapshot(record):
             "sampleRate": record.get("_sampleRate") or "",
             "normalized": bool(record.get("_normalized")),
         },
+        "kind": record.get("_kind", "course"),
+        "aiSummary": bool(record.get("_aiSummary")),
+        "expiresAt": record.get("_expiresAt") or "",
+        "downloads": {"audio": record.get("_audioRel") or ""},
     }
 
 
@@ -915,6 +921,7 @@ _PERSIST_FIELDS = (
     "courseName", "logFile", "outputs", "error", "startedAt", "endedAt",
     "_language", "_volumeDb", "_duration", "_sampleRate", "_normalized",
     "_partial", "_created", "_started", "_ended",
+    "_kind", "_aiSummary", "_expiresAt", "_taskDir", "_audioRel",
 )
 
 
@@ -1042,6 +1049,11 @@ def _restore_locked():
         record["_started"] = record.get("_started")
         record["_ended"] = record.get("_ended")
         record["_partial"] = bool(record.get("_partial"))
+        record["_kind"] = record.get("_kind") or "course"
+        record["_aiSummary"] = bool(record.get("_aiSummary"))
+        record["_expiresAt"] = record.get("_expiresAt") or ""
+        record["_taskDir"] = record.get("_taskDir")
+        record["_audioRel"] = record.get("_audioRel")
         record["_language"] = record.get("_language") or ""
         _JOBS[record["id"]] = record
         restored += 1
@@ -1129,8 +1141,10 @@ def _run_job(record):
     _append_log(log_abs, "=" * 66)
     _append_log(log_abs, "任务 %s" % job_id)
     _append_log(log_abs, "音频 %s" % record["_audioPath"])
-    _append_log(log_abs, "课程 %s（id=%s）"
-                % (record["courseName"], record["courseId"]))
+    _append_log(log_abs, "任务类型 %s" % record.get("_kind", "course"))
+    if record.get("_kind") == "course":
+        _append_log(log_abs, "课程 %s（id=%s）"
+                    % (record["courseName"], record["courseId"]))
     _append_log(log_abs, "语言 %s（%s）"
                 % (record["_language"], record.get("_languageSource") or "课程配置"))
     _append_log(log_abs, "输出 %s" % record["_noteRel"])
@@ -1206,6 +1220,28 @@ def _run_job(record):
                     % counts)
     else:
         _append_log(log_abs, "三种格式段数一致：%s" % (counts[0],))
+
+    if record.get("_kind") == "standalone":
+        outputs = {
+            "transcript": _rel_path(root, txt_path),
+            "srt": _rel_path(root, srt_path),
+            "json": _rel_path(root, json_path),
+        }
+        with _LOCK:
+            current = _JOBS.get(job_id)
+            if current is not None:
+                current["outputs"] = dict(outputs)
+        if record.get("_aiSummary"):
+            _check_cancel(record)
+            _set_step(record, STEP_SUMMARIZE, 4, "正在生成 AI 总结…")
+            _summarize_standalone(record, txt_path)
+            outputs["summary"] = _rel_path(root, os.path.join(record["_taskDir"], "summary.md"))
+        with _LOCK:
+            current = _JOBS.get(job_id)
+            if current is not None:
+                current["outputs"] = outputs
+        _finish(job_id, STATE_DONE, "完成")
+        return
 
     # ---------------- 第 4 步：整理笔记 ----------------
     _check_cancel(record)
@@ -1296,7 +1332,8 @@ def _prune_locked():
     while len(_JOBS) > MAX_JOBS:
         victim = None
         for existing_id, existing in _JOBS.items():
-            if existing["state"] in TERMINAL_STATES:
+            if (existing["state"] in TERMINAL_STATES
+                    and existing.get("_kind") != "standalone"):
                 victim = existing_id
                 break
         if victim is None:
@@ -1462,6 +1499,205 @@ def submit(root, audio_path, course_id, language=None):
     _ensure_worker()
     _persist()
     return job_id
+
+
+def _summarize_standalone(record, transcript_path):
+    """生成不绑定课程的通用总结；只读取本任务的转写稿。"""
+    src_dir = os.path.join(record["_root"], "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    import summarize
+    dotenv, dotenv_path = summarize.load_project_dotenv()
+    api_key, _source = summarize.resolve_api_key(None, dotenv, dotenv_path)
+    if not api_key:
+        raise RuntimeError("尚未配置 DeepSeek API Key；可关闭 AI 总结后仅获取转写稿")
+    model, _ = summarize.resolve_setting(None, "DEEPSEEK_MODEL", dotenv,
+                                         summarize.DEFAULT_MODEL)
+    base_url, _ = summarize.resolve_setting(None, "DEEPSEEK_BASE_URL", dotenv,
+                                             summarize.DEFAULT_BASE_URL)
+    with io.open(transcript_path, encoding="utf-8") as fh:
+        transcript = fh.read()
+    if not transcript.strip():
+        raise RuntimeError("转写稿为空，无法生成总结")
+    system = ("你是中文录音整理助手。根据转写稿生成准确、结构清晰的中文总结；"
+              "不确定之处明确标注，不补造信息。输出 Markdown，含标题、摘要、要点和待办事项。")
+    response = summarize.call_api(
+        api_key, model, system,
+        "请整理以下录音转写稿。\n\n" + transcript,
+        max_tokens=4096, temperature=0.2,
+        api_url=base_url.rstrip("/") + "/chat/completions")
+    try:
+        content = response["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError("AI 总结服务返回格式异常") from None
+    summary_path = os.path.join(record["_taskDir"], "summary.md")
+    with io.open(summary_path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content.rstrip() + "\n")
+
+
+def submit_standalone(root, audio_path, language="auto", ai_summary=False):
+    """创建独立录音任务，所有输入和产物归档到独立的 30 天任务目录。"""
+    if not root or not os.path.isdir(root):
+        raise ValueError("项目根目录不存在")
+    root = os.path.abspath(str(root))
+    source = os.path.abspath(str(audio_path or ""))
+    if not os.path.isfile(source):
+        raise ValueError("音频文件不存在")
+    actual_language = _normalize_language(language, "auto")
+    init(root)
+    with _LOCK:
+        job_id = _new_job_id_locked()
+    task_dir = os.path.join(root, ".cache", "standalone", job_id)
+    os.makedirs(task_dir, exist_ok=False)
+    audio_dir = os.path.join(task_dir, "audio")
+    transcript_dir = os.path.join(task_dir, "transcripts")
+    os.makedirs(audio_dir)
+    os.makedirs(transcript_dir)
+    audio_name = os.path.basename(source)
+    archived_audio = os.path.join(audio_dir, audio_name)
+    try:
+        shutil.copy2(source, archived_audio)
+    except OSError:
+        shutil.rmtree(task_dir, ignore_errors=True)
+        raise
+    # 上传暂存文件已复制进独立任务目录，可立即移除，避免重复占用磁盘。
+    upload_root = os.path.abspath(os.path.join(root, ".cache", "uploads"))
+    try:
+        if os.path.commonpath([upload_root, source]) == upload_root:
+            os.unlink(source)
+    except (OSError, ValueError):
+        pass
+    stem = os.path.splitext(audio_name)[0]
+    log_rel = ".cache/standalone/%s/task.log" % job_id
+    log_abs = os.path.join(task_dir, "task.log")
+    now = time.time()
+    expires_at = datetime.datetime.fromtimestamp(
+        now + RETENTION_DAYS * 86400).isoformat(timespec="seconds")
+    record = {
+        "id": job_id, "state": STATE_QUEUED, "step": "", "stepIndex": 0,
+        "message": "排队中…", "audio": audio_name, "courseId": "",
+        "courseName": "单录音处理", "logFile": log_rel, "outputs": {},
+        "error": "", "startedAt": "", "endedAt": "",
+        "_root": root, "_audioPath": archived_audio, "_language": actual_language,
+        "_languageSource": "本次提交", "_volumeDb": None, "_duration": "",
+        "_sampleRate": "", "_normalized": False, "_partial": False,
+        "_workAudioPath": archived_audio,
+        "_workDir": os.path.join(task_dir, "normalized"),
+        "_transcriptDir": transcript_dir,
+        "_txtPath": os.path.join(transcript_dir, stem + ".txt"),
+        "_srtPath": os.path.join(transcript_dir, stem + ".srt"),
+        "_jsonPath": os.path.join(transcript_dir, stem + ".json"),
+        "_noteAbs": "", "_noteRel": "", "_noteAltAbs": None,
+        "_logAbs": log_abs, "_created": now, "_started": None, "_ended": None,
+        "_cancel": threading.Event(), "_proc": None,
+        "_kind": "standalone", "_aiSummary": bool(ai_summary),
+        "_expiresAt": expires_at, "_taskDir": task_dir,
+        "_audioRel": _rel_path(root, archived_audio),
+    }
+    with _LOCK:
+        _JOBS[job_id] = record
+        _prune_locked()
+    _append_log(log_abs, "独立录音任务已提交：%s；AI 总结：%s"
+                % (audio_name, "开启" if ai_summary else "关闭"))
+    try:
+        _QUEUE.put_nowait(job_id)
+    except queue.Full:
+        with _LOCK:
+            _JOBS.pop(job_id, None)
+        shutil.rmtree(task_dir, ignore_errors=True)
+        raise JobQueueFull("排队已满（最多 %d 个任务），请稍后再试" % MAX_QUEUED_JOBS)
+    _ensure_worker()
+    _persist()
+    return job_id
+
+
+def cleanup_expired(root):
+    """清理超过 30 天的独立任务与未认领上传缓存。"""
+    root = os.path.abspath(str(root))
+    cutoff = time.time() - RETENTION_DAYS * 86400
+    changed = False
+    expired_records = []
+    with _LOCK:
+        for job_id, record in list(_JOBS.items()):
+            if record.get("_kind") != "standalone" or record["state"] not in TERMINAL_STATES + (STATE_INTERRUPTED,):
+                continue
+            try:
+                expired = datetime.datetime.fromisoformat(record.get("_expiresAt") or "") <= datetime.datetime.now()
+            except ValueError:
+                expired = float(record.get("_created") or time.time()) <= cutoff
+            if expired:
+                expired_records.append((job_id, record))
+    for job_id, record in expired_records:
+        try:
+            shutil.rmtree(record.get("_taskDir") or "")
+        except OSError:
+            continue
+        with _LOCK:
+            if _JOBS.get(job_id) is record:
+                del _JOBS[job_id]
+                changed = True
+    standalone = os.path.join(root, ".cache", "standalone")
+    if os.path.isdir(standalone):
+        for name in os.listdir(standalone):
+            path = os.path.join(standalone, name)
+            try:
+                if os.path.isdir(path) and os.path.getmtime(path) <= cutoff:
+                    shutil.rmtree(path)
+            except OSError:
+                continue
+    uploads = os.path.join(root, ".cache", "uploads")
+    if os.path.isdir(uploads):
+        for name in os.listdir(uploads):
+            path = os.path.join(uploads, name)
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) <= cutoff:
+                    os.unlink(path)
+            except OSError:
+                continue
+    if changed:
+        _persist()
+
+
+def delete_job(job_id):
+    """删除已完成/失败/取消的独立录音任务及其全部文件。"""
+    with _LOCK:
+        record = _JOBS.get(job_id)
+        if not record or record.get("_kind") != "standalone":
+            return False
+        if record["state"] not in TERMINAL_STATES + (STATE_INTERRUPTED,):
+            return False
+        task_dir = record.get("_taskDir")
+        if not task_dir:
+            return False
+        root = record["_root"]
+        if os.path.commonpath([root, os.path.abspath(task_dir)]) != root:
+            return False
+        del _JOBS[job_id]
+    try:
+        shutil.rmtree(task_dir)
+    except OSError:
+        with _LOCK:
+            _JOBS[job_id] = record
+        raise
+    _persist()
+    return True
+
+
+def retry_job(job_id):
+    """以原参数重新排队一个已失败或中断的任务。"""
+    with _LOCK:
+        record = _JOBS.get(job_id)
+        if not record or record["state"] not in (STATE_FAILED, STATE_INTERRUPTED):
+            return None
+        root = record["_root"]
+        audio_path = record.get("_audioPath") or os.path.join(root, record.get("_audioRel") or "")
+        kind = record.get("_kind", "course")
+        language = record.get("_language") or "auto"
+        course_id = record.get("courseId")
+        ai_summary = record.get("_aiSummary", False)
+    if kind == "standalone":
+        return submit_standalone(root, audio_path, language, ai_summary)
+    return submit(root, audio_path, course_id, language)
 
 
 def status(job_id):

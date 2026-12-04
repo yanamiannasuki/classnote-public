@@ -257,6 +257,16 @@
   }
   .jobbox .bar i{display:block;height:100%;background:var(--ink);width:0;transition:width .3s ease;}
   .jobbox .err{color:#8C2F1D;}
+  .standalone{border:1px solid var(--rule);padding:16px 18px;margin:18px 0 24px;background:#fff;}
+  .standalone h2{font:600 17px var(--serif);margin:0 0 4px;}
+  .standalone p{font-size:12.5px;color:var(--ink-3);margin:4px 0 12px;}
+  .standalone-form{display:flex;gap:10px;align-items:center;flex-wrap:wrap;}
+  .standalone-form input,.standalone-form select{font:inherit;font-size:13px;padding:7px;border:1px solid var(--rule);background:#fff;}
+  .standalone-tasks{display:grid;gap:10px;margin-top:16px;}
+  .standalone-task{border-top:1px solid var(--rule-soft);padding-top:10px;font-size:13px;}
+  .task-actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:7px;}
+  .task-actions button,.task-actions a{font-size:12px;color:var(--ink-2);text-decoration:underline;text-underline-offset:2px;}
+  .task-actions button:hover,.task-actions a:hover{color:var(--ink);}
 
   .newcourse{
     margin-top:20px;
@@ -534,6 +544,21 @@
         <button class="toggle" id="toggleProcess" type="button">处理新录音</button>
       </div>
     </div>
+
+    <section class="standalone" aria-labelledby="standaloneTitle">
+      <h2 id="standaloneTitle">单录音处理</h2>
+      <p>独立于课程；音频、转写和总结保留 30 天，到期自动清理。选择 AI 总结会把转写文本发送到 DeepSeek 并产生 API 费用。</p>
+      <div class="standalone-form">
+        <input id="standaloneFile" type="file" accept="audio/*,.m4a,.mp3,.wav,.aac,.flac,.ogg,.opus,.amr">
+        <select id="standaloneLang" aria-label="转写语言">
+          <option value="auto">自动识别</option><option value="zh">中文</option><option value="en">英文</option>
+        </select>
+        <label><input id="standaloneSummary" type="checkbox"> 使用 AI 总结（会产生费用）</label>
+        <button class="go" id="standaloneStart" type="button">上传并处理</button>
+      </div>
+      <div class="jobbox" id="standaloneUploadStatus" hidden></div>
+      <div class="standalone-tasks" id="standaloneTasks"><span class="loading">正在读取任务…</span></div>
+    </section>
 
     <section class="process" id="process" hidden>
       <div class="process-row">
@@ -1048,6 +1073,70 @@ async function uploadFile(file){
   }
 }
 
+async function startStandalone(){
+  const file = $('standaloneFile').files && $('standaloneFile').files[0];
+  const status = $('standaloneUploadStatus');
+  const btn = $('standaloneStart');
+  if(!file){ status.hidden=false; status.innerHTML='<p class="err">请先选择音频文件。</p>'; return; }
+  if($('standaloneSummary').checked && !confirm('AI 总结会把转写文本发送给 DeepSeek，可能产生 API 费用；具体金额取决于录音长度、文本和模型。继续吗？')) return;
+  btn.disabled=true; status.hidden=false; status.textContent='正在上传音频…';
+  try{
+    const uploaded = await fetch('/api/upload', {method:'POST',headers:authHeaders({'X-Filename':encodeURIComponent(file.name)}),body:file});
+    const up = await uploaded.json();
+    if(!uploaded.ok || up.error) throw new Error(up.error || '上传失败');
+    status.textContent='音频已上传，正在创建任务…';
+    const r = await fetch('/api/standalone', {method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({path:up.path,language:$('standaloneLang').value,aiSummary:$('standaloneSummary').checked})});
+    const d = await r.json();
+    if(!r.ok || d.error) throw new Error(d.error || '无法创建任务');
+    $('standaloneFile').value=''; status.textContent='任务已加入队列。';
+    await refreshStandalone();
+  }catch(e){ status.innerHTML='<p class="err">'+esc(e.message)+'</p>'; }
+  finally{ btn.disabled=false; }
+}
+
+async function standaloneAction(id, action){
+  if(action==='delete' && !confirm('永久删除这项单录音任务及其音频、转写和总结？')) return;
+  try{
+    const r=await fetch('/api/jobs/'+encodeURIComponent(id)+'/'+action,{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
+    const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'操作失败');
+    if(action==='retry' && d.id) pollStandalone(d.id);
+    await refreshStandalone();
+  }catch(e){ alert(e.message); }
+}
+
+function pollStandalone(id){
+  const timer=setInterval(async()=>{
+    try{const r=await fetch('/api/jobs/'+encodeURIComponent(id));const j=await r.json();await refreshStandalone();
+      if(['done','failed','cancelled','interrupted'].includes(j.state)) clearInterval(timer);
+    }catch(_){clearInterval(timer);}
+  },2000);
+}
+
+function renderStandalone(jobs){
+  const box=$('standaloneTasks');
+  if(!jobs.length){box.innerHTML='<span class="loading">暂无单录音任务</span>';return;}
+  box.innerHTML=jobs.map(j=>{
+    const pct=j.state==='done'?100:Math.max(3,Math.round(((j.stepIndex||0)+(j.state==='running'?0.5:0))/(j.stepTotal||5)*100));
+    const days=j.expiresAt?Math.max(0,Math.ceil((new Date(j.expiresAt).getTime()-Date.now())/86400000)):30;
+    let downloads='';
+    Object.keys(j.outputs||{}).forEach(k=>{downloads+='<a href="/api/jobs/'+encodeURIComponent(j.id)+'/download?file='+encodeURIComponent(k)+'">下载'+({transcript:'转写稿',srt:'SRT',json:'JSON',summary:'AI 总结'}[k]||k)+'</a>';});
+    downloads+='<a href="/api/jobs/'+encodeURIComponent(j.id)+'/download?file=audio">下载原音频</a>';
+    let actions='';
+    if(['queued','running'].includes(j.state)) actions+='<button type="button" data-action="cancel">取消</button>';
+    if(['failed','interrupted'].includes(j.state)) actions+='<button type="button" data-action="retry">重试</button>';
+    if(['done','failed','cancelled','interrupted'].includes(j.state)) actions+='<button type="button" data-action="delete">删除</button>';
+    return '<div class="standalone-task" data-job="'+escAttr(j.id)+'"><strong>'+esc(j.audio)+'</strong>　'+esc(j.state)+'　'+esc(j.message||'')
+      +'<div class="bar"><i style="width:'+pct+'%"></i></div><small>约 '+days+' 天后自动清理'+(j.aiSummary?' · 已启用 AI 总结':' · 仅转写')+'</small>'
+      +(j.error?'<p class="err">'+esc(j.error)+'</p>':'')
+      +'<div class="task-actions">'+downloads+actions+'</div></div>';
+  }).join('');
+  box.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>standaloneAction(b.closest('[data-job]').dataset.job,b.dataset.action)));
+}
+
+async function refreshStandalone(){
+  try{const r=await fetch('/api/standalone');const d=await r.json();renderStandalone(d.jobs||[]);}catch(_){$('standaloneTasks').innerHTML='<span class="err">读取独立任务失败</span>';}
+}
+
 async function createCourse(){
   const id = $('newId').value.trim();
   const name = $('newName').value.trim();
@@ -1077,6 +1166,7 @@ async function createCourse(){
 }
 
 function wireProcess(){
+  $('standaloneStart').addEventListener('click', startStandalone);
   const toggle = $('toggleProcess');
   toggle.addEventListener('click', () => {
     const box = $('process');
@@ -1121,6 +1211,8 @@ document.addEventListener('keydown', e => {
 
 (async function boot(){
   wireProcess();
+  refreshStandalone();
+  setInterval(refreshStandalone, 10000);
   try{
     const r = await fetch('/api/courses');
     const d = await r.json();
