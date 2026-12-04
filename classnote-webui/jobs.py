@@ -44,6 +44,7 @@ classnote-webui 的 server.py 目前只能只读浏览已有笔记；本模块�
 """
 import datetime
 import shutil
+import ctypes
 import io
 import json
 import os
@@ -127,6 +128,25 @@ TERMINAL_STATES = (STATE_DONE, STATE_FAILED, STATE_CANCELLED)
 STATE_INTERRUPTED = "interrupted"
 RETENTION_DAYS = 30
 
+WHISPER_MODEL_CATALOG = (
+    {"id": "tiny", "label": "Tiny · 最轻量", "minBytes": 64 * 1024 * 1024,
+     "diskEstimate": "约 75 MB", "resource": "低", "quality": "基础"},
+    {"id": "base", "label": "Base · 轻量", "minBytes": 128 * 1024 * 1024,
+     "diskEstimate": "约 145 MB", "resource": "低", "quality": "基础"},
+    {"id": "small", "label": "Small · 均衡", "minBytes": 420 * 1024 * 1024,
+     "diskEstimate": "约 480 MB", "resource": "中", "quality": "较好"},
+    {"id": "medium", "label": "Medium · 高精度", "minBytes": 1350 * 1024 * 1024,
+     "diskEstimate": "约 1.5 GB", "resource": "高", "quality": "高"},
+    {"id": "large-v3-turbo", "label": "Large-v3 Turbo · 高精度/较快", "minBytes": 1450 * 1024 * 1024,
+     "diskEstimate": "约 1.6 GB", "resource": "高", "quality": "高"},
+    {"id": "large-v3", "label": "Large-v3 · 最高精度", "minBytes": 2800 * 1024 * 1024,
+     "diskEstimate": "约 3.1 GB", "resource": "很高", "quality": "最高"},
+)
+_MODEL_REQUIRED_FILES = ("config.json", "model.bin", "tokenizer.json",
+                         "preprocessor_config.json")
+_GPU_CACHE = {"checkedAt": 0, "value": {"available": False}}
+_GPU_CACHE_LOCK = threading.Lock()
+
 # 内存中最多保留的任务数；超出时优先丢弃最旧的已结束任务
 MAX_JOBS = 50
 
@@ -188,6 +208,10 @@ class JobQueueFull(Exception):
 
     单独一个异常类型，方便 server.py 返回 429 而不是笼统的 400。
     """
+
+
+class DiskSpaceLow(Exception):
+    """磁盘剩余空间不足以安全处理当前音频。"""
 
 
 class _JobCancelled(Exception):
@@ -313,6 +337,184 @@ def _course_info(root, course_id):
     language = course.get("language") or _defaults.get("language") or "zh"
     return {"id": course_id, "dataDir": data_dir, "name": name,
             "language": language}
+
+
+def _configured_whisper_model(root):
+    """读取与 transcribe.py 相同的项目 defaults.whisper_model。"""
+    try:
+        _defaults, _courses = _import_summarize(root).parse_courses_yaml(
+            os.path.join(root, "courses.yaml"))
+        return (_defaults.get("whisper_model") or "large-v3").strip()
+    except Exception:
+        return "large-v3"
+
+
+def _configured_whisper_device(root):
+    try:
+        defaults, _courses = _import_summarize(root).parse_courses_yaml(
+            os.path.join(root, "courses.yaml"))
+        return (defaults.get("device") or "cuda").strip().lower()
+    except Exception:
+        return "cuda"
+
+
+def _model_path(root, model_id):
+    value = str(model_id or _configured_whisper_model(root)).strip()
+    if os.path.isabs(value):
+        return value
+    if "/" in value or "\\" in value:
+        return os.path.abspath(os.path.join(root, value))
+    return os.path.join(root, "models", "faster-whisper-" + value)
+
+
+def _model_complete(path, model_id=None):
+    try:
+        if not all(os.path.isfile(os.path.join(path, name))
+                   for name in _MODEL_REQUIRED_FILES):
+            return False
+        if not any(os.path.isfile(os.path.join(path, name))
+                   for name in ("vocabulary.json", "vocabulary.txt")):
+            return False
+        spec = next((x for x in WHISPER_MODEL_CATALOG
+                     if x["id"] == model_id), None)
+        size = os.path.getsize(os.path.join(path, "model.bin"))
+        return bool(size and (not spec or size >= spec["minBytes"]))
+    except OSError:
+        return False
+
+
+def _system_memory_bytes():
+    if os.name != "nt":
+        return None
+    class _MemoryStatus(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+    status = _MemoryStatus()
+    status.dwLength = ctypes.sizeof(status)
+    try:
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.ullTotalPhys)
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _gpu_info():
+    now = time.time()
+    with _GPU_CACHE_LOCK:
+        if now - _GPU_CACHE["checkedAt"] < 60:
+            return dict(_GPU_CACHE["value"])
+        result = {"available": False}
+        if os.name == "nt":
+            try:
+                with tempfile.TemporaryFile(mode="w+b") as output:
+                    proc = subprocess.run(
+                        ["nvidia-smi", "--query-gpu=name,memory.total,memory.free",
+                         "--format=csv,noheader,nounits"],
+                        stdout=output, stderr=subprocess.DEVNULL,
+                        timeout=3, check=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if proc.returncode == 0:
+                        output.seek(0)
+                        line = output.readline().decode("utf-8", "replace").strip()
+                        parts = [p.strip() for p in line.split(",")]
+                        if len(parts) >= 3:
+                            result = {"available": True, "name": parts[0],
+                                      "memoryTotalBytes": int(parts[1]) * 1024 * 1024,
+                                      "memoryFreeBytes": int(parts[2]) * 1024 * 1024}
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                pass
+        _GPU_CACHE["checkedAt"] = now
+        _GPU_CACHE["value"] = result
+        return dict(result)
+
+
+def _recommend_model(ram_bytes, gpu, configured_device="cuda"):
+    gib = 1024 ** 3
+    if configured_device != "cpu" and gpu.get("available"):
+        vram = gpu.get("memoryFreeBytes", 0)
+        if vram >= 8 * gib:
+            return "large-v3", "检测到 NVIDIA 显卡，当前可用显存不少于 8 GB。"
+        if vram >= 5 * gib:
+            return "large-v3-turbo", "检测到 NVIDIA 显卡，可用显存适合 Turbo 模型。"
+        if vram >= 2 * gib:
+            return "small", "显存有限，建议用 Small 降低显存占用。"
+        return "base", "显卡可用显存较少，建议选 Base。"
+    prefix = ("项目配置使用 CPU；" if configured_device == "cpu"
+              else "未检测到可用 NVIDIA 显卡，且项目仍配置为 CUDA；改为 CPU 后可采用以下建议：")
+    if ram_bytes is not None and ram_bytes >= 24 * gib:
+        return "medium", prefix + "系统内存充足，可考虑 CPU Medium。"
+    if ram_bytes is not None and ram_bytes >= 12 * gib:
+        return "small", prefix + "CPU 模式建议从 Small 起步。"
+    if ram_bytes is not None and ram_bytes >= 6 * gib:
+        return "base", prefix + "Base 对 CPU 和内存较友好。"
+    return "tiny", prefix + "内存较少或不可读，Tiny 是较稳妥的 CPU 起点。"
+
+
+def runtime_status(root):
+    """汇总本机模型、硬件推荐和当前项目盘剩余空间。"""
+    root = os.path.abspath(str(root))
+    default_model = _configured_whisper_model(root)
+    configured_device = _configured_whisper_device(root)
+    models = []
+    for spec in WHISPER_MODEL_CATALOG:
+        entry = dict(spec)
+        entry["downloaded"] = _model_complete(
+            _model_path(root, spec["id"]), spec["id"])
+        models.append(entry)
+    default_spec = next((x for x in WHISPER_MODEL_CATALOG
+                         if x["id"] == default_model), None)
+    default_downloaded = _model_complete(
+        _model_path(root, default_model), default_spec["id"] if default_spec else None)
+    ram = _system_memory_bytes()
+    gpu = _gpu_info()
+    recommended, reason = _recommend_model(ram, gpu, configured_device)
+    try:
+        disk_free = shutil.disk_usage(root).free
+    except OSError:
+        disk_free = None
+    return {
+        "models": models,
+        "defaultModel": default_model,
+        "defaultModelDownloaded": default_downloaded,
+        "configuredDevice": configured_device,
+        "recommendedModel": recommended,
+        "recommendationReason": reason,
+        "systemMemoryBytes": ram,
+        "cpuLogicalCount": os.cpu_count(),
+        "gpu": gpu,
+        "diskFreeBytes": disk_free,
+        "diskLow": disk_free is not None and disk_free < 8 * 1024 ** 3,
+    }
+
+
+def _validate_task_model(root, model):
+    configured = _configured_whisper_model(root)
+    selected = str(model or configured).strip()
+    if not selected:
+        selected = "large-v3"
+    if model and selected not in {item["id"] for item in WHISPER_MODEL_CATALOG}:
+        raise ValueError("所选 Whisper 模型不在支持列表中")
+    spec = next((x for x in WHISPER_MODEL_CATALOG if x["id"] == selected), None)
+    if not _model_complete(_model_path(root, selected), selected if spec else None):
+        raise ValueError("Whisper 模型 %s 尚未完整下载。请先运行 .venv/Scripts/python.exe src/download_model.py --model %s"
+                         % (selected, selected if spec else "<模型名>"))
+    return selected
+
+
+def _check_disk_space(root, audio_path):
+    try:
+        free = shutil.disk_usage(root).free
+        audio_bytes = os.path.getsize(audio_path)
+    except OSError as exc:
+        raise DiskSpaceLow("无法检查项目磁盘空间：%s" % exc) from None
+    required = max(512 * 1024 * 1024, audio_bytes * 2 + 256 * 1024 * 1024)
+    if free < required:
+        raise DiskSpaceLow("磁盘空间不足：当前可用 %.1f GB，建议至少保留 %.1f GB 后再处理。"
+                           % (free / (1024 ** 3), required / (1024 ** 3)))
 
 
 def _normalize_language(language, fallback):
@@ -849,6 +1051,7 @@ def _snapshot(record):
         "aiSummary": bool(record.get("_aiSummary")),
         "expiresAt": record.get("_expiresAt") or "",
         "downloads": {"audio": record.get("_audioRel") or ""},
+        "model": record.get("_model") or "",
     }
 
 
@@ -931,6 +1134,7 @@ _PERSIST_FIELDS = (
     "_language", "_volumeDb", "_duration", "_sampleRate", "_normalized",
     "_partial", "_created", "_started", "_ended",
     "_kind", "_aiSummary", "_expiresAt", "_taskDir", "_audioRel",
+    "_model",
 )
 
 
@@ -1063,6 +1267,7 @@ def _restore_locked():
         record["_expiresAt"] = record.get("_expiresAt") or ""
         record["_taskDir"] = record.get("_taskDir")
         record["_audioRel"] = record.get("_audioRel")
+        record["_model"] = record.get("_model") or _configured_whisper_model(root)
         record["_language"] = record.get("_language") or ""
         _JOBS[record["id"]] = record
         restored += 1
@@ -1201,6 +1406,7 @@ def _run_job(record):
         work_audio,
         "--vad", "off",                                   # 课堂录音不做静音过滤
         "--language", record.get("_language") or "zh",     # 中英混排的课必须 auto
+        "--model", record.get("_model") or _configured_whisper_model(root),
         "--out-dir", record["_transcriptDir"],
         "--formats", "txt,srt,json",
     ]
@@ -1366,7 +1572,7 @@ def _new_job_id_locked():
 # 公开接口
 # --------------------------------------------------------------------------
 
-def submit(root, audio_path, course_id, language=None):
+def submit(root, audio_path, course_id, language=None, model=None):
     """提交一个处理任务，立刻返回 job_id（字符串）。
 
     后台线程执行，不阻塞调用方。课程 id 找不到、language 非法时**同步**抛
@@ -1395,6 +1601,8 @@ def submit(root, audio_path, course_id, language=None):
     init(root)
 
     audio_path = os.path.abspath(str(audio_path))
+    if not os.path.isfile(audio_path):
+        raise ValueError("音频文件不存在或不是普通文件：%s" % audio_path)
     audio_name = os.path.basename(audio_path)
     if not audio_name:
         raise ValueError("audio_path 不是文件路径：%s" % audio_path)
@@ -1413,6 +1621,8 @@ def submit(root, audio_path, course_id, language=None):
     # 语言：网页传了就用网页的，没传（None/空串）就沿用 courses.yaml 的配置；
     # 非法值在这里同步抛 ValueError，不让它跑到转写步骤才失败。
     actual_language = _normalize_language(language, course["language"])
+    actual_model = _validate_task_model(root, model)
+    _check_disk_space(root, audio_path)
     overridden = bool(isinstance(language, str) and language.strip())
     language_source = "本次提交覆盖" if overridden else "课程配置"
 
@@ -1463,6 +1673,7 @@ def submit(root, audio_path, course_id, language=None):
             "_audioPath": audio_path,
             # 本次实际使用的语言（网页覆盖 > 课程配置）；status() 里公开为 language
             "_language": actual_language,
+            "_model": actual_model,
             "_languageSource": language_source,
             # probe 结果（status() 里公开为 audioInfo）；probe 跑之前是空值
             "_volumeDb": None,
@@ -1549,7 +1760,7 @@ def _summarize_standalone(record, transcript_path):
         fh.write(content.rstrip() + "\n")
 
 
-def submit_standalone(root, audio_path, language="auto", ai_summary=False):
+def submit_standalone(root, audio_path, language="auto", ai_summary=False, model=None):
     """创建独立录音任务，所有输入和产物归档到独立的 30 天任务目录。"""
     if not root or not os.path.isdir(root):
         raise ValueError("项目根目录不存在")
@@ -1558,6 +1769,8 @@ def submit_standalone(root, audio_path, language="auto", ai_summary=False):
     if not os.path.isfile(source):
         raise ValueError("音频文件不存在")
     actual_language = _normalize_language(language, "auto")
+    actual_model = _validate_task_model(root, model)
+    _check_disk_space(root, source)
     init(root)
     with _LOCK:
         job_id = _new_job_id_locked()
@@ -1594,6 +1807,7 @@ def submit_standalone(root, audio_path, language="auto", ai_summary=False):
         "error": "", "startedAt": "", "endedAt": "",
         "_root": root, "_audioPath": archived_audio, "_language": actual_language,
         "_languageSource": "本次提交", "_volumeDb": None, "_duration": "",
+        "_model": actual_model,
         "_sampleRate": "", "_normalized": False, "_partial": False,
         "_workAudioPath": archived_audio,
         "_workDir": os.path.join(task_dir, "normalized"),
@@ -1709,9 +1923,10 @@ def retry_job(job_id):
         language = record.get("_language") or "auto"
         course_id = record.get("courseId")
         ai_summary = record.get("_aiSummary", False)
+        model = record.get("_model")
     if kind == "standalone":
-        return submit_standalone(root, audio_path, language, ai_summary)
-    return submit(root, audio_path, course_id, language)
+        return submit_standalone(root, audio_path, language, ai_summary, model)
+    return submit(root, audio_path, course_id, language, model)
 
 
 def status(job_id):

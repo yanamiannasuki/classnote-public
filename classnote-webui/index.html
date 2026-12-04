@@ -556,6 +556,12 @@
       <p class="api-setting-status" id="apiKeyStatus">正在读取 API 设置…</p>
       <p class="api-setting-status" id="apiTestStatus"></p>
     </details>
+
+    <details class="newcourse" id="runtimeBox">
+      <summary>运行状态与 Whisper 模型</summary>
+      <p class="api-setting-status" id="runtimeStatus">正在检查本机硬件、模型和磁盘空间…</p>
+      <div class="api-setting-note" id="modelInventory"></div>
+    </details>
   </aside>
 
   <main class="main">
@@ -575,6 +581,7 @@
         <select id="standaloneLang" aria-label="转写语言">
           <option value="auto">自动识别</option><option value="zh">中文</option><option value="en">英文</option>
         </select>
+        <select id="standaloneModel" aria-label="Whisper 模型"><option value="">读取模型中…</option></select>
         <label><input id="standaloneSummary" type="checkbox"> 使用 AI 总结（会产生费用）</label>
         <button class="go" id="standaloneStart" type="button">上传并处理</button>
       </div>
@@ -601,6 +608,8 @@
           <option value="auto">自动 auto</option>
           <option value="en">英文 en</option>
         </select>
+        <label for="courseModel">Whisper 模型</label>
+        <select id="courseModel"><option value="">读取模型中…</option></select>
         <button class="go" id="startBtn" type="button">开始处理</button>
       </div>
       <p class="process-note" id="processNote">
@@ -800,7 +809,7 @@ function mdToHtml(src){
 // ---------------------------------------------------------------------------
 // 状态
 // ---------------------------------------------------------------------------
-const state = { courses: [], course: null, note: null };
+const state = { courses: [], course: null, note: null, runtime: null };
 
 const $ = id => document.getElementById(id);
 
@@ -1049,6 +1058,50 @@ async function refreshApiSettings(){
   }catch(e){$('apiKeyStatus').textContent='API 设置读取失败：'+e.message;}
 }
 
+function fillModelSelect(id, runtime, preferRecommended){
+  const sel=$(id); if(!sel || !runtime) return;
+  const previous=sel.value;
+  const configured=runtime.defaultModel||'';
+  sel.innerHTML='';
+  const follow=document.createElement('option'); follow.value='';
+  follow.textContent='跟随项目配置（'+configured+'）'; sel.appendChild(follow);
+  (runtime.models||[]).forEach(m=>{
+    const o=document.createElement('option'); o.value=m.id;
+    o.textContent=m.label+' · '+m.diskEstimate+' · '+(m.downloaded?'已下载':'未下载');
+    o.disabled=!m.downloaded; sel.appendChild(o);
+  });
+  const recommended=(runtime.models||[]).find(m=>m.id===runtime.recommendedModel && m.downloaded);
+  const isDownloaded=id=>(runtime.models||[]).some(m=>m.id===id && m.downloaded);
+  const isCatalogModel=(runtime.models||[]).some(m=>m.id===configured);
+  if(previous && isDownloaded(previous)) sel.value=previous;
+  else if(preferRecommended && recommended
+          && (runtime.configuredDevice==='cpu' || (runtime.gpu&&runtime.gpu.available))) sel.value=runtime.recommendedModel;
+  else if(configured && runtime.defaultModelDownloaded && !isCatalogModel) sel.value='';
+  else if(isDownloaded(configured)) sel.value=configured;
+  else {const first=(runtime.models||[]).find(m=>m.downloaded); sel.value=first?first.id:'';}
+}
+
+function formatBytes(n){
+  if(n==null) return '未知';
+  if(n>=1024**3) return (n/1024**3).toFixed(1)+' GB';
+  return (n/1024**2).toFixed(0)+' MB';
+}
+
+async function refreshRuntime(){
+  try{
+    const r=await fetch('/api/runtime'); const d=await r.json();
+    if(!r.ok || d.error) throw new Error(d.error||'状态读取失败');
+    state.runtime=d;
+    const gpu=d.gpu&&d.gpu.available?d.gpu.name+'（显存 '+formatBytes(d.gpu.memoryFreeBytes)+' 可用）':'未检测到 NVIDIA GPU，建议 CPU 模式';
+    $('runtimeStatus').textContent='内存 '+formatBytes(d.systemMemoryBytes)+' · CPU 逻辑核心 '+(d.cpuLogicalCount||'未知')+' · 配置设备 '+(d.configuredDevice||'未知')+' · '+gpu+' · 项目磁盘可用 '+formatBytes(d.diskFreeBytes)+(d.diskLow?'（空间偏少）':'');
+    $('modelInventory').innerHTML='<p>智能推荐：<strong>'+esc(d.recommendedModel)+'</strong>。'+esc(d.recommendationReason)+'</p>'
+      +(d.diskLow?'<p class="err">磁盘空间低于 8 GB。录音处理和模型下载都需要临时空间。</p>':'')
+      +(d.configuredDevice==='cuda' && !(d.gpu&&d.gpu.available)?'<p class="err">当前项目配置为 CUDA，但没有检测到 NVIDIA GPU。若这台电脑只用 CPU，请把 courses.yaml 的 defaults.device 改成 cpu；模型建议不会自动替你改这个设置。</p>':'')
+      +'<ul>'+(d.models||[]).map(m=>'<li>'+esc(m.label)+'：'+(m.downloaded?'已下载':'未下载')+'，'+esc(m.diskEstimate)+'；资源需求 '+esc(m.resource)+'。'+(!m.downloaded?' 下载命令：<code>.venv/Scripts/python.exe src/download_model.py --model '+esc(m.id)+'</code>':'')+'</li>').join('')+'</ul>';
+    fillModelSelect('standaloneModel',d,true); fillModelSelect('courseModel',d,false);
+  }catch(e){$('runtimeStatus').textContent='运行状态检查失败：'+e.message;}
+}
+
 async function saveApiKey(){
   const input=$('apiKeyInput'); const value=input.value.trim();
   if(!value){$('apiTestStatus').textContent='请先粘贴 API Key。';return;}
@@ -1100,6 +1153,7 @@ function renderJob(j){
   if(j.outputs && j.outputs.note){
     html += '<dt>笔记</dt><dd>'+esc(j.outputs.note)+'</dd>';
   }
+  if(j.model) html += '<dt>模型</dt><dd>'+esc(j.model)+'</dd>';
   if(j.logFile){
     html += '<dt>日志</dt><dd>'+esc(j.logFile)+'</dd>';
   }
@@ -1144,6 +1198,7 @@ async function startProcess(){
   try{
     const payload = {path:p, courseId:cid};
     if(lang) payload.language = lang;
+    if($('courseModel').value) payload.model = $('courseModel').value;
     const r = await fetch('/api/process', {
       method:'POST',
       headers: authHeaders({'Content-Type':'application/json'}),
@@ -1183,6 +1238,17 @@ async function startStandalone(){
   const status = $('standaloneUploadStatus');
   const btn = $('standaloneStart');
   if(!file){ status.hidden=false; status.innerHTML='<p class="err">请先选择音频文件。</p>'; return; }
+  const runtime=state.runtime;
+  if(!runtime){ status.hidden=false; status.innerHTML='<p class="err">正在检查模型和磁盘状态，请稍后再试。</p>'; return; }
+  const chosen=$('standaloneModel').value;
+  const ready=chosen
+    ?(runtime.models||[]).some(m=>m.id===chosen && m.downloaded)
+    :!!runtime.defaultModelDownloaded;
+  if(!ready){ status.hidden=false; status.innerHTML='<p class="err">所选模型尚未下载完整。请先在左侧「运行状态与 Whisper 模型」按提示下载模型。</p>'; return; }
+  const reserve=file.size+Math.max(512*1024*1024,file.size*2+256*1024*1024);
+  if(runtime.diskFreeBytes!=null && runtime.diskFreeBytes<reserve){
+    status.hidden=false; status.innerHTML='<p class="err">磁盘空间不足：当前 '+esc(formatBytes(runtime.diskFreeBytes))+'，这段音频建议至少先留出 '+esc(formatBytes(reserve))+'。请释放空间后重试。</p>'; return;
+  }
   if($('standaloneSummary').checked && !confirm('AI 总结会把转写文本发送给 DeepSeek，可能产生 API 费用；具体金额取决于录音长度、文本和模型。继续吗？')) return;
   btn.disabled=true; status.hidden=false; status.textContent='正在上传音频…';
   try{
@@ -1190,7 +1256,9 @@ async function startStandalone(){
     const up = await uploaded.json();
     if(!uploaded.ok || up.error) throw new Error(up.error || '上传失败');
     status.textContent='音频已上传，正在创建任务…';
-    const r = await fetch('/api/standalone', {method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({path:up.path,language:$('standaloneLang').value,aiSummary:$('standaloneSummary').checked})});
+    const payload={path:up.path,language:$('standaloneLang').value,aiSummary:$('standaloneSummary').checked};
+    if($('standaloneModel').value) payload.model=$('standaloneModel').value;
+    const r = await fetch('/api/standalone', {method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)});
     const d = await r.json();
     if(!r.ok || d.error) throw new Error(d.error || '无法创建任务');
     $('standaloneFile').value=''; status.textContent='任务已加入队列。';
@@ -1231,7 +1299,7 @@ function renderStandalone(jobs){
     if(['failed','interrupted'].includes(j.state)) actions+='<button type="button" data-action="retry">重试</button>';
     if(['done','failed','cancelled','interrupted'].includes(j.state)) actions+='<button type="button" data-action="delete">删除</button>';
     return '<div class="standalone-task" data-job="'+escAttr(j.id)+'"><strong>'+esc(j.audio)+'</strong>　'+esc(j.state)+'　'+esc(j.message||'')
-      +'<div class="bar"><i style="width:'+pct+'%"></i></div><small>约 '+days+' 天后自动清理'+(j.aiSummary?' · 已启用 AI 总结':' · 仅转写')+'</small>'
+      +'<div class="bar"><i style="width:'+pct+'%"></i></div><small>模型 '+esc(j.model||'项目默认')+' · 约 '+days+' 天后自动清理'+(j.aiSummary?' · 已启用 AI 总结':' · 仅转写')+'</small>'
       +(j.error?'<p class="err">'+esc(j.error)+'</p>':'')
       +'<div class="task-actions">'+downloads+actions+'</div></div>';
   }).join('');
@@ -1322,8 +1390,10 @@ document.addEventListener('keydown', e => {
   refreshStandalone();
   refreshTrash();
   refreshApiSettings();
+  refreshRuntime();
   setInterval(refreshStandalone, 10000);
   setInterval(refreshTrash, 30000);
+  setInterval(refreshRuntime, 60000);
   try{
     const r = await fetch('/api/courses');
     const d = await r.json();

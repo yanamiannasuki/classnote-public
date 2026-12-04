@@ -15,6 +15,7 @@
 """
 import argparse
 import os
+import shutil
 import sys
 import time
 import urllib.error
@@ -42,6 +43,69 @@ REPO_FILES = {
         "vocabulary.txt": None,
     },
 }
+
+# faster-whisper 官方模型映射（large-v3-turbo 使用其官方 utils.py 指向的仓库）。
+MODEL_REPOS = {
+    "tiny": "Systran/faster-whisper-tiny",
+    "base": "Systran/faster-whisper-base",
+    "small": "Systran/faster-whisper-small",
+    "medium": "Systran/faster-whisper-medium",
+    "large-v3-turbo": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+    "large-v3": "Systran/faster-whisper-large-v3",
+}
+MODEL_MIN_BYTES = {
+    "tiny": 64 * 1024 * 1024,
+    "base": 128 * 1024 * 1024,
+    "small": 420 * 1024 * 1024,
+    "medium": 1350 * 1024 * 1024,
+    "large-v3-turbo": 1450 * 1024 * 1024,
+    "large-v3": 2800 * 1024 * 1024,
+}
+MODEL_FILES = ["config.json", "model.bin", "tokenizer.json",
+               "preprocessor_config.json", "vocabulary.json", "vocabulary.txt"]
+
+
+def download_model_size(model, dest_dir):
+    """下载可选 Whisper 预设到 transcribe.py 使用的本地模型目录。"""
+    repo = MODEL_REPOS[model]
+    project = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    target = dest_dir or os.path.join(project, "models", "faster-whisper-" + model)
+    os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
+    free = shutil.disk_usage(os.path.dirname(os.path.abspath(target))).free
+    required = MODEL_MIN_BYTES[model] + 512 * 1024 * 1024
+    if free < required:
+        log("not enough free disk space: %.1f GB free; about %.1f GB recommended"
+            % (free / 1024 ** 3, required / 1024 ** 3))
+        return 3
+    try:
+        from huggingface_hub import snapshot_download
+    except ImportError:
+        log("huggingface_hub is missing; install requirements.txt first")
+        return 2
+    log("model    : %s" % model)
+    log("repo     : %s" % repo)
+    log("endpoint : %s" % HF_ENDPOINT)
+    log("dest     : %s" % target)
+    try:
+        snapshot_download(repo_id=repo, local_dir=target,
+                          endpoint=HF_ENDPOINT, allow_patterns=MODEL_FILES)
+    except Exception as exc:  # noqa: BLE001
+        log("download incomplete (%s); rerun this command to resume" % type(exc).__name__)
+        return 1
+    if not all(os.path.isfile(os.path.join(target, name))
+               for name in MODEL_FILES[:4]):
+        log("download incomplete: required model files are missing")
+        return 1
+    if not any(os.path.isfile(os.path.join(target, name))
+               for name in MODEL_FILES[4:]):
+        log("download incomplete: vocabulary file is missing")
+        return 1
+    weight_size = os.path.getsize(os.path.join(target, "model.bin"))
+    if weight_size < MODEL_MIN_BYTES[model]:
+        log("download incomplete: model.bin is smaller than expected")
+        return 1
+    log("ALL FILES COMPLETE")
+    return 0
 
 
 def log(msg):
@@ -138,29 +202,36 @@ def download_one(repo, filename, dest_dir, max_rounds=60):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repo", default="Systran/faster-whisper-large-v3")
+    ap.add_argument("--repo", default=None,
+                    help="旧版自定义仓库（仅 large-v3 / medium 的文件清单可用）")
+    ap.add_argument("--model", choices=sorted(MODEL_REPOS),
+                    help="下载 tiny / base / small / medium / large-v3-turbo / large-v3")
     ap.add_argument("--out", default=None,
                     help="模型保存目录（默认 <project>/models/<model-name>）")
     args = ap.parse_args()
 
+    if args.model:
+        return download_model_size(args.model, args.out)
+
     here = os.path.dirname(os.path.abspath(__file__))
     project = os.path.dirname(here)
-    model_name = args.repo.split("/")[-1]
+    repo = args.repo or "Systran/faster-whisper-large-v3"
+    model_name = repo.split("/")[-1]
     dest_dir = args.out or os.path.join(project, "models", model_name)
 
-    files = list(REPO_FILES.get(args.repo, {}).keys())
+    files = list(REPO_FILES.get(repo, {}).keys())
     if not files:
         log(f"unknown repo {args.repo}; pass files explicitly")
         return 2
 
     log(f"endpoint : {HF_ENDPOINT}")
-    log(f"repo     : {args.repo}")
+    log(f"repo     : {repo}")
     log(f"dest     : {dest_dir}")
     log(f"files    : {len(files)}")
 
     all_ok = True
     for fn in files:
-        if not download_one(args.repo, fn, dest_dir):
+        if not download_one(repo, fn, dest_dir):
             all_ok = False
             break  # model.bin 优先且最关键，失败就停
 

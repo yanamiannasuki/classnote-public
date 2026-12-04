@@ -116,6 +116,16 @@ AI 总结默认关闭。启用后会将转写文本发送到 DeepSeek，可能�
 
 「测试连接」只向配置的 HTTPS API 地址发送 `GET /models`，校验认证并确认项目当前配置的模型 ID 在返回列表里；不发送录音或转写稿，不触发总结/计费请求。DeepSeek 的模型列表接口定义见[官方 API 文档](https://api-docs.deepseek.com/zh-cn/api/list-models/)。
 
+### Whisper 模型与运行状态
+
+左侧「运行状态与 Whisper 模型」显示系统内存、CPU 逻辑核心、NVIDIA 显存、项目盘可用空间和本机各预设模型是否完整下载。课程任务与单录音任务都可选择 tiny、base、small、medium、large-v3-turbo 或 large-v3；尚未下载的选项会禁用。系统按可读内存、显存和 `courses.yaml` 的 `defaults.device` 给出建议，不会自动下载或切换硬件模式。下载示例：
+
+```powershell
+.venv\Scripts\python.exe src\download_model.py --model small
+```
+
+开始转写前会按音频大小和磁盘剩余空间做保守预检；磁盘信息不可读时会在任务创建阶段给出错误。模型文件的显示容量是近似值。
+
 ## 新建课程
 
 「处理新录音」面板下面有个折叠的「新建课程」，填 id / 课程名 / 语言即可。
@@ -151,6 +161,7 @@ id 规则：小写字母开头，只用小写字母、数字、连字符，2–3
 | POST | `/api/settings/api-key` | DPAPI 加密保存 `{apiKey}` |
 | POST | `/api/settings/api-key/delete` | 删除当前用户本机保存的 Key |
 | POST | `/api/settings/test-connection` | `GET /models` 认证及模型可用性检查 |
+| GET | `/api/runtime` | 运行硬件、模型下载状态、推荐模型与磁盘剩余空间 |
 
 > ⚠️ **测接口别用 PowerShell 5.1 的 `Invoke-WebRequest`** ——
 > 它会把 UTF-8 中文 body 编码坏，服务端收到非法 JSON 回 400，看起来像接口坏了。

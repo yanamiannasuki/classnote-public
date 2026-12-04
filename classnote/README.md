@@ -89,12 +89,22 @@ DEEPSEEK_API_KEY=你的密钥
 
 `.env` 与 `courses.yaml` 都**不会**进版本库（见 `.gitignore`）。
 
+Web UI 也提供 API Key 输入、加密保存和删除；UI 保存的当前 Windows 用户密钥优先于 `.env` 和环境变量。页面不会回显密钥明文。
+
+Whisper 模型保存在本地 `models/`，不会自动下载。可选模型包括 tiny、base、small、medium、large-v3-turbo 和 large-v3；下载示例：
+
+```powershell
+.venv\Scripts\python.exe src\download_model.py --model small
+```
+
+Web UI 会显示已下载模型、本机内存/显卡与项目磁盘空间，并给出模型建议。模型文件大小是近似值；CPU/GPU 实际速度与内存需求会随设备和录音变化。OpenAI Whisper 提供各模型相对速度与参考显存需求，详见[官方模型说明](https://github.com/openai/whisper#available-models-and-languages)。
+
 ### 配置优先级
 
 同一个设置，从高到低：
 
 ```
-命令行参数  >  .env  >  环境变量  >  courses.yaml 的 defaults  >  内置默认值
+命令行参数  >  Web UI 本机密钥（仅 Key）  >  .env  >  环境变量  >  courses.yaml defaults  >  内置默认值
 ```
 
 （`.env` 与同名环境变量同时存在时，`.env` 优先。）

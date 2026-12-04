@@ -1187,6 +1187,18 @@ def test_deepseek_connection(root):
             "availableModels": models}
 
 
+def _remove_uploaded_temp(root, audio_path):
+    """清理任务提交失败后遗留的 Web UI 上传暂存文件。"""
+    upload_root = os.path.abspath(os.path.join(root, ".cache", "uploads"))
+    target = os.path.abspath(str(audio_path or ""))
+    try:
+        if (os.path.commonpath([upload_root, target]) == upload_root
+                and os.path.isfile(target) and not os.path.islink(target)):
+            os.unlink(target)
+    except (OSError, ValueError):
+        pass
+
+
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Don't forward the bearer key to a host returned by an HTTP redirect."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -1343,6 +1355,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"items": list_trash(self.root)})
             if path == "/api/settings":
                 return self._json(api_settings_status(self.root))
+            if path == "/api/runtime":
+                return self._json(_jobs().runtime_status(self.root))
             if path.startswith("/api/jobs/"):
                 tail = path[len("/api/jobs/"):].strip("/").split("/")
                 jid = tail[0]
@@ -1409,19 +1423,19 @@ class Handler(BaseHTTPRequestHandler):
                 audio = (payload.get("path") or "").strip().strip('"')
                 course_id = (payload.get("courseId") or "").strip()
                 language = (payload.get("language") or "").strip() or None
+                model = (payload.get("model") or "").strip() or None
                 if not audio:
                     return self._error("请填音频路径")
                 if not course_id:
                     return self._error("请选课程")
                 try:
                     job_id = _jobs().submit(self.root, audio, course_id,
-                                            language=language)
-                except TypeError:
-                    # jobs.py 还没升级出 language 参数时的兼容路径
-                    job_id = _jobs().submit(self.root, audio, course_id)
+                                            language=language, model=model)
                 except _jobs().JobQueueFull as exc:
                     # 排队满了要明确告诉用户"没排上"，而不是假装成功
                     return self._error(str(exc), 429)
+                except _jobs().DiskSpaceLow as exc:
+                    return self._error(str(exc), 507)
                 return self._json({"id": job_id}, 202)
 
             if path == "/api/standalone":
@@ -1432,9 +1446,20 @@ class Handler(BaseHTTPRequestHandler):
                     job_id = _jobs().submit_standalone(
                         self.root, audio,
                         language=payload.get("language") or "auto",
-                        ai_summary=bool(payload.get("aiSummary", False)))
+                        ai_summary=bool(payload.get("aiSummary", False)),
+                        model=payload.get("model") or None)
                 except _jobs().JobQueueFull as exc:
+                    _remove_uploaded_temp(self.root, audio)
                     return self._error(str(exc), 429)
+                except _jobs().DiskSpaceLow as exc:
+                    _remove_uploaded_temp(self.root, audio)
+                    return self._error(str(exc), 507)
+                except ValueError as exc:
+                    _remove_uploaded_temp(self.root, audio)
+                    return self._error(str(exc), 400)
+                except OSError as exc:
+                    _remove_uploaded_temp(self.root, audio)
+                    return self._error("无法保存独立任务文件：%s" % exc, 500)
                 return self._json({"id": job_id}, 202)
 
             if path == "/api/settings/api-key":
@@ -1501,6 +1526,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"deleted": True})
 
             return self._error("没有这个地址: %s" % path, 404)
+        except _jobs().DiskSpaceLow as exc:
+            return self._error(str(exc), 507)
         except FileNotFoundError as exc:
             return self._error("找不到: %s" % exc, 404)
         except KeyError as exc:
