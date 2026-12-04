@@ -106,6 +106,10 @@ probe → prepare → transcribe → clean → summarize
 
 AI 总结默认关闭。启用后会将转写文本发送到 DeepSeek，可能产生 API 费用；不开启时仍会生成 TXT、SRT、JSON 转写稿。单录音任务支持查看进度、下载产物、取消、失败后重试和删除。
 
+### 课程笔记回收站
+
+笔记正文上方的「移入回收站」只移动 Markdown 文件。原音频和转写稿保留原路径，回收站默认保留 30 天；期间可以恢复笔记，恢复后不会再按原期限清理。用户选择立即永久删除或到期后，程序才会尝试一并删除精确关联的音频与转写文件。只按 Markdown frontmatter 的「来源」和对应课程目录关联；来源不明确、文件在回收站期间发生变化，或仍被其它笔记/回收站项目引用时，程序会保留该源文件。
+
 ## 新建课程
 
 「处理新录音」面板下面有个折叠的「新建课程」，填 id / 课程名 / 语言即可。
@@ -133,6 +137,10 @@ id 规则：小写字母开头，只用小写字母、数字、连字符，2–3
 | GET | `/api/jobs/<id>/download?file=transcript` | 下载任务产物（仅允许任务登记的文件类型） |
 | POST | `/api/jobs/<id>/retry` | 重试失败/中断任务 |
 | POST | `/api/jobs/<id>/delete` | 删除已结束的独立任务及归档 |
+| GET | `/api/trash` | 课程笔记回收站清单（访问时清理到期项目） |
+| POST | `/api/notes/trash` | 移入课程笔记 `{course, file}`，只移动 Markdown |
+| POST | `/api/trash/<id>/restore` | 恢复 Markdown 并取消到期删除 |
+| POST | `/api/trash/<id>/delete` | 立即永久删除笔记及安全确认的关联源文件 |
 
 > ⚠️ **测接口别用 PowerShell 5.1 的 `Invoke-WebRequest`** ——
 > 它会把 UTF-8 中文 body 编码坏，服务端收到非法 JSON 回 400，看起来像接口坏了。

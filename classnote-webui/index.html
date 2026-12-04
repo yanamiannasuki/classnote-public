@@ -267,6 +267,12 @@
   .task-actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:7px;}
   .task-actions button,.task-actions a{font-size:12px;color:var(--ink-2);text-decoration:underline;text-underline-offset:2px;}
   .task-actions button:hover,.task-actions a:hover{color:var(--ink);}
+  .trashbox{border-bottom:1px solid var(--rule);padding:4px 0 14px;margin:0 0 18px;font-size:13px;}
+  .trashbox summary{cursor:pointer;color:var(--ink-2);}
+  .trash-item{border-top:1px solid var(--rule-soft);padding:10px 0;}
+  .trash-item small{display:block;color:var(--ink-3);}
+  .note-delete{font:inherit;font-size:12px;color:var(--ink-3);text-decoration:underline;text-underline-offset:3px;cursor:pointer;}
+  .note-delete:hover{color:#8C2F1D;}
 
   .newcourse{
     margin-top:20px;
@@ -559,6 +565,11 @@
       <div class="jobbox" id="standaloneUploadStatus" hidden></div>
       <div class="standalone-tasks" id="standaloneTasks"><span class="loading">正在读取任务…</span></div>
     </section>
+
+    <details class="trashbox" id="trashBox">
+      <summary>课程笔记回收站（30 天后清理）</summary>
+      <div id="trashItems"><span class="loading">正在读取回收站…</span></div>
+    </details>
 
     <section class="process" id="process" hidden>
       <div class="process-row">
@@ -900,6 +911,7 @@ async function selectCourse(c){
   renderCourses(); renderRail();
   $('doc').innerHTML = '<p class="loading">读取中…</p>';
   if(c.notes.length) await selectNote(c.notes[0]);
+  else $('doc').innerHTML = '<p class="empty">这门课程目前没有笔记。已删除的笔记可在回收站恢复。</p>';
 }
 
 function syncHash(){
@@ -928,9 +940,10 @@ async function selectNote(n){
     $('doc').innerHTML =
       '<div class="doc-top">'
       +   '<h2 class="doc-title">'+esc(d.title)+'</h2>'
-      +   '<div class="facts">'+facts.join('')+'</div>'
+      +   '<div class="facts">'+facts.join('')+'<button class="note-delete" id="trashNoteBtn" type="button">移入回收站</button></div>'
       + '</div>'
       + '<div class="body">'+mdToHtml(d.body)+'</div>';
+    $('trashNoteBtn').addEventListener('click', trashCurrentNote);
     renderOutline();
     window.scrollTo({top:0, behavior:'instant'});
   }catch(e){
@@ -974,7 +987,41 @@ async function refreshCourses(){
     renderRail();
     const target = again.notes.find(n => n.file === keep) || again.notes[again.notes.length-1];
     if(target) selectNote(target);
+    else { state.note=null; $('doc').innerHTML='<p class="empty">这门课程目前没有笔记。已删除的笔记可在回收站恢复。</p>'; }
   }
+}
+
+async function trashCurrentNote(){
+  if(!state.course || !state.note) return;
+  if(!confirm('将这篇 Markdown 移入回收站？原音频和转写稿会保留在原处，30 天后再尝试一并清理。')) return;
+  try{
+    const r=await fetch('/api/notes/trash',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({course:state.course.name,file:state.note.file})});
+    const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'移入回收站失败');
+    await refreshCourses(); await refreshTrash();
+  }catch(e){alert(e.message);}
+}
+
+async function trashAction(id, action){
+  if(action==='delete' && !confirm('永久删除这篇笔记？系统会尝试删除未被其它笔记引用且未被修改的原音频和转写稿。')) return;
+  try{
+    const r=await fetch('/api/trash/'+encodeURIComponent(id)+'/'+action,{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
+    const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'回收站操作失败');
+    if(action==='delete' && d.preservedFiles && d.preservedFiles.length) alert('笔记已永久删除；有 '+d.preservedFiles.length+' 个关联文件因被其它笔记引用、已修改或无法确认而保留。');
+    await refreshTrash(); await refreshCourses();
+  }catch(e){alert(e.message);}
+}
+
+async function refreshTrash(){
+  try{
+    const r=await fetch('/api/trash'); const d=await r.json();
+    if(!r.ok || d.error) throw new Error(d.error||'读取失败');
+    const box=$('trashItems'); const items=d.items||[];
+    if(!items.length){box.innerHTML='<p class="loading">回收站为空。</p>';return;}
+    box.innerHTML=items.map(x=>'<div class="trash-item" data-trash="'+escAttr(x.id)+'"><strong>'+esc(x.filename)+'</strong>　'+esc(x.course)
+      +'<small>约 '+x.daysLeft+' 天后清理 · '+(x.linkedFiles||[]).length+' 个已关联源文件</small>'
+      +'<div class="task-actions"><button type="button" data-action="restore">恢复</button><button type="button" data-action="delete">永久删除</button></div></div>').join('');
+    box.querySelectorAll('[data-action]').forEach(b=>b.addEventListener('click',()=>trashAction(b.closest('[data-trash]').dataset.trash,b.dataset.action)));
+  }catch(e){$('trashItems').innerHTML='<p class="err">回收站读取失败：'+esc(e.message)+'</p>';}
 }
 
 function renderJob(j){
@@ -1212,7 +1259,9 @@ document.addEventListener('keydown', e => {
 (async function boot(){
   wireProcess();
   refreshStandalone();
+  refreshTrash();
   setInterval(refreshStandalone, 10000);
+  setInterval(refreshTrash, 30000);
   try{
     const r = await fetch('/api/courses');
     const d = await r.json();

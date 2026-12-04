@@ -44,11 +44,15 @@
     POST /api/upload                   上传音频（要令牌）
     POST /api/courses                  新建课程（要令牌）
     POST /api/jobs/<id>/cancel         取消任务（要令牌）
+    POST /api/notes/trash              移入 30 天回收站（要令牌）
+    POST /api/trash/<id>/restore       恢复回收站笔记（要令牌）
+    POST /api/trash/<id>/delete        立即永久删除回收站项目（要令牌）
 
     写接口都要求 `X-Classnote-Token` 头 + `Host`/`Origin` 校验；
     JSON 接口还要求 `Content-Type: application/json`。
 """
 import argparse
+import datetime
 import io
 import json
 import os
@@ -61,6 +65,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -153,6 +158,10 @@ TOKEN_PLACEHOLDER = "__CLASSNOTE_TOKEN__"
 LOOPBACK_ONLY_HOSTS = ("127.0.0.1", "localhost")
 
 _JOBS_MOD = None
+_TRASH_LOCK = threading.RLock()
+TRASH_RETENTION_DAYS = 30
+TRASH_SOURCE_EXTS = (".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg",
+                     ".opus", ".amr", ".mp4")
 
 
 def _jobs():
@@ -345,13 +354,14 @@ def list_courses(root):
         return courses
     index = load_course_index(root)
 
-    for name in sorted(os.listdir(data_dir)):
+    folders = {name for name in os.listdir(data_dir)
+               if os.path.isdir(os.path.join(data_dir, name))}
+    folders.update(index.keys())
+    for name in sorted(folders):
         cdir = os.path.join(data_dir, name)
         notes_dir = os.path.join(cdir, "notes")
-        if not os.path.isdir(notes_dir):
-            continue
         notes = []
-        for fn in sorted(os.listdir(notes_dir)):
+        for fn in sorted(os.listdir(notes_dir)) if os.path.isdir(notes_dir) else []:
             if not fn.endswith(".md"):
                 continue
             path = os.path.join(notes_dir, fn)
@@ -377,14 +387,13 @@ def list_courses(root):
                 "mtime": int(stat.st_mtime),
                 "meta": meta,
             })
-        if notes:
-            notes.sort(key=sort_key)
-            info = index.get(name, {})
-            courses.append({
-                "name": name,
-                "id": info.get("id", ""),
-                "notes": notes,
-            })
+        notes.sort(key=sort_key)
+        info = index.get(name, {})
+        courses.append({
+            "name": name,
+            "id": info.get("id", ""),
+            "notes": notes,
+        })
     return courses
 
 
@@ -811,6 +820,286 @@ def read_note(root, course, filename):
     }
 
 
+def _safe_project_path(root, rel):
+    """把仓库内 POSIX 相对路径解析为绝对路径并拒绝越界。"""
+    if not isinstance(rel, str) or not rel or "\\" in rel:
+        raise ValueError("回收站路径无效")
+    if any(part in ("", ".", "..") for part in rel.split("/")):
+        raise ValueError("回收站路径包含非法片段")
+    base = os.path.abspath(root)
+    target = os.path.abspath(os.path.join(base, *rel.split("/")))
+    if os.path.commonpath([base, target]) != base:
+        raise ValueError("回收站路径越界")
+    if os.path.commonpath([os.path.realpath(base), os.path.realpath(target)]) != os.path.realpath(base):
+        raise ValueError("回收站路径经过链接跳出项目目录")
+    return target
+
+
+def _source_names(meta):
+    sources = meta.get("来源") or []
+    if isinstance(sources, str):
+        sources = [sources]
+    if not isinstance(sources, list):
+        return []
+    names = []
+    for source in sources:
+        if not isinstance(source, str):
+            continue
+        name = os.path.basename(source.replace("\\", "/"))
+        if name == source or source.replace("\\", "/").endswith("/" + name):
+            if name and name not in (".", "..") and name not in names:
+                names.append(name)
+    return names
+
+
+def _capture_file(root, path, allowed_base):
+    """登记可精确关联的音频/转写文件，记录状态供到期时再次核对。"""
+    try:
+        base = os.path.abspath(allowed_base)
+        absolute = os.path.abspath(path)
+        if os.path.commonpath([base, absolute]) != base:
+            return None
+        root_real = os.path.realpath(root)
+        if (os.path.commonpath([root_real, os.path.realpath(absolute)]) != root_real
+                or os.path.commonpath([os.path.realpath(base), os.path.realpath(absolute)])
+                != os.path.realpath(base)):
+            return None
+        if os.path.islink(absolute) or not os.path.isfile(absolute):
+            return None
+        stat = os.stat(absolute, follow_symlinks=False)
+        return {"path": os.path.relpath(absolute, root).replace(os.sep, "/"),
+                "size": stat.st_size, "mtimeNs": getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9))}
+    except (OSError, ValueError):
+        return None
+
+
+def _linked_source_files(root, course_dir, meta):
+    """按课程 data_dir 和 frontmatter 来源精确查找转写稿及原音频。"""
+    links = []
+    transcript_dir = os.path.join(root, "transcripts", course_dir)
+    audio_dir = os.path.join(root, "audio", course_dir)
+    for source in _source_names(meta):
+        stem, ext = os.path.splitext(source)
+        if ext.lower() not in (".txt", ".srt", ".json") or not stem:
+            continue
+        for suffix in (".txt", ".srt", ".json"):
+            item = _capture_file(root, os.path.join(transcript_dir, stem + suffix), transcript_dir)
+            if item and item["path"] not in [x["path"] for x in links]:
+                links.append(item)
+        # 仅当该目录中恰好存在一个同 stem 音频时才关联，避免同名冲突时误删。
+        try:
+            matches = [os.path.join(audio_dir, n) for n in os.listdir(audio_dir)
+                       if os.path.splitext(n)[0] == stem
+                       and os.path.splitext(n)[1].lower() in TRASH_SOURCE_EXTS]
+        except OSError:
+            matches = []
+        if len(matches) == 1:
+            item = _capture_file(root, matches[0], audio_dir)
+            if item and item["path"] not in [x["path"] for x in links]:
+                links.append(item)
+    return links
+
+
+def _trash_item_dir(root, item_id):
+    if not re.fullmatch(r"[0-9a-f]{32}", str(item_id or "")):
+        raise ValueError("回收站项目编号无效")
+    path = os.path.join(root, ".cache", "trash", "notes", item_id)
+    if os.path.commonpath([os.path.abspath(root), os.path.abspath(path)]) != os.path.abspath(root):
+        raise ValueError("回收站路径无效")
+    if os.path.islink(path) or os.path.commonpath([os.path.realpath(root), os.path.realpath(path)]) != os.path.realpath(root):
+        raise ValueError("回收站目录无效")
+    return path
+
+
+def _read_trash_item(root, item_id):
+    folder = _trash_item_dir(root, item_id)
+    meta_path = os.path.join(folder, "item.json")
+    with io.open(meta_path, encoding="utf-8") as fh:
+        item = json.load(fh)
+    if item.get("id") != item_id:
+        raise ValueError("回收站记录编号不匹配")
+    return folder, item
+
+
+def trash_note(root, course, filename):
+    """将课程 Markdown 移入回收站，原音频和转写稿保留原位。"""
+    root = os.path.abspath(root)
+    if not isinstance(course, str) or not course or validate_data_dir(course) != course:
+        raise ValueError("课程目录名无效")
+    if (not filename or os.path.basename(filename) != filename
+            or not filename.endswith(".md") or ".." in filename or len(filename) > 240):
+        raise ValueError("笔记文件名无效")
+    source = os.path.join(root, "data", course, "notes", filename)
+    _safe_project_path(root, os.path.relpath(source, root).replace(os.sep, "/"))
+    if not os.path.isfile(source) or os.path.islink(source):
+        raise FileNotFoundError(filename)
+    with io.open(source, encoding="utf-8") as fh:
+        text = fh.read()
+    meta, _body = read_frontmatter(text)
+    linked = _linked_source_files(root, course, meta)
+    item_id = uuid.uuid4().hex
+    folder = _trash_item_dir(root, item_id)
+    os.makedirs(folder, exist_ok=False)
+    now = datetime.datetime.now()
+    item = {
+        "id": item_id, "course": course, "filename": filename,
+        "deletedAt": now.isoformat(timespec="seconds"),
+        "expiresAt": (now + datetime.timedelta(days=TRASH_RETENTION_DAYS)).isoformat(timespec="seconds"),
+        "linkedFiles": linked,
+    }
+    target_note = os.path.join(folder, filename)
+    try:
+        os.replace(source, target_note)
+        temp = os.path.join(folder, ".item.tmp")
+        with io.open(temp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(item, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temp, os.path.join(folder, "item.json"))
+    except BaseException:
+        if os.path.isfile(target_note) and not os.path.exists(source):
+            try:
+                os.makedirs(os.path.dirname(source), exist_ok=True)
+                os.replace(target_note, source)
+            except OSError:
+                pass
+        try:
+            import shutil
+            shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            pass
+        raise
+    return {"id": item_id, "filename": filename, "expiresAt": item["expiresAt"],
+            "linkedCount": len(linked)}
+
+
+def list_trash(root):
+    root = os.path.abspath(root)
+    folder = os.path.join(root, ".cache", "trash", "notes")
+    items = []
+    if not os.path.isdir(folder):
+        return items
+    now = datetime.datetime.now()
+    for item_id in os.listdir(folder):
+        try:
+            _item_folder, item = _read_trash_item(root, item_id)
+            expires = datetime.datetime.fromisoformat(item["expiresAt"])
+            item["daysLeft"] = max(0, int((expires - now).total_seconds() // 86400) + 1)
+            items.append(item)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return sorted(items, key=lambda x: x.get("deletedAt", ""), reverse=True)
+
+
+def restore_trash_note(root, item_id):
+    root = os.path.abspath(root)
+    folder, item = _read_trash_item(root, item_id)
+    course, filename = item.get("course"), item.get("filename")
+    if (not isinstance(course, str) or not course or ".." in course
+            or "/" in course or "\\" in course or not isinstance(filename, str)
+            or os.path.basename(filename) != filename or not filename.endswith(".md")):
+        raise ValueError("回收站笔记路径无效")
+    if validate_data_dir(course) != course:
+        raise ValueError("回收站课程目录无效")
+    source = os.path.join(folder, filename)
+    target = os.path.join(root, "data", course, "notes", filename)
+    _safe_project_path(root, os.path.relpath(target, root).replace(os.sep, "/"))
+    if os.path.exists(target):
+        raise FileExistsError("原位置已存在同名笔记；请先改名或移走它")
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    os.replace(source, target)
+    import shutil
+    shutil.rmtree(folder, ignore_errors=True)
+    return {"restored": True, "course": course, "filename": filename}
+
+
+def _active_source_paths(root, exclude_trash_id=None):
+    active, trashed = set(), set()
+    data_root = os.path.join(root, "data")
+    if os.path.isdir(data_root):
+        for course in os.listdir(data_root):
+            notes_dir = os.path.join(data_root, course, "notes")
+            if not os.path.isdir(notes_dir):
+                continue
+            for filename in os.listdir(notes_dir):
+                if not filename.endswith(".md"):
+                    continue
+                try:
+                    with io.open(os.path.join(notes_dir, filename), encoding="utf-8") as fh:
+                        meta, _ = read_frontmatter(fh.read())
+                    active.update(x["path"] for x in _linked_source_files(root, course, meta))
+                except OSError:
+                    continue
+    for item in list_trash(root):
+        if item.get("id") == exclude_trash_id:
+            continue
+        trashed.update(x.get("path") for x in item.get("linkedFiles", []) if x.get("path"))
+    return active, trashed
+
+
+def permanently_delete_trash_note(root, item_id):
+    """永久删除回收站笔记及未被其它笔记引用且未变化的关联源文件。"""
+    import shutil
+    root = os.path.abspath(root)
+    folder, item = _read_trash_item(root, item_id)
+    filename = item.get("filename")
+    course = item.get("course")
+    if (not isinstance(filename, str) or os.path.basename(filename) != filename
+            or not filename.endswith(".md") or ".." in filename
+            or not isinstance(course, str) or validate_data_dir(course) != course):
+        raise ValueError("回收站记录中的笔记路径无效")
+    active, other_trash = _active_source_paths(root, exclude_trash_id=item_id)
+    current_note = os.path.join(folder, filename)
+    if os.path.isfile(current_note):
+        os.unlink(current_note)
+    removed, preserved = [], []
+    for linked in item.get("linkedFiles") or []:
+        rel = linked.get("path") if isinstance(linked, dict) else None
+        if not isinstance(rel, str):
+            continue
+        # 只允许删除登记在 audio/<course>/ 或 transcripts/<course>/ 下的文件。
+        parts = rel.split("/")
+        if (len(parts) != 3 or parts[0] not in ("audio", "transcripts")
+                or parts[1] != course or parts[1] in (".", "..")):
+            preserved.append(rel)
+            continue
+        ext = os.path.splitext(parts[-1])[1].lower()
+        if ((parts[0] == "audio" and ext not in TRASH_SOURCE_EXTS)
+                or (parts[0] == "transcripts" and ext not in (".txt", ".srt", ".json"))):
+            preserved.append(rel)
+            continue
+        if rel in active or rel in other_trash:
+            preserved.append(rel)
+            continue
+        try:
+            path = _safe_project_path(root, rel)
+            stat = os.stat(path, follow_symlinks=False)
+            if (os.path.islink(path) or stat.st_size != linked.get("size")
+                    or getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9)) != linked.get("mtimeNs")):
+                preserved.append(rel)
+                continue
+            os.unlink(path)
+            removed.append(rel)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            preserved.append(rel)
+    shutil.rmtree(folder, ignore_errors=True)
+    return {"deleted": True, "removedFiles": removed, "preservedFiles": preserved}
+
+
+def cleanup_trash(root):
+    """服务启动及回收站访问时清理到期项目。"""
+    now = datetime.datetime.now()
+    for item in list_trash(root):
+        try:
+            expires = datetime.datetime.fromisoformat(item["expiresAt"])
+            if expires <= now:
+                permanently_delete_trash_note(root, item["id"])
+        except (OSError, ValueError, KeyError):
+            continue
+
+
 def linked_notes(root, body):
     """找出正文里用 [[...]] 或 [文本](文件.md) 引用的其它笔记名。"""
     names = set()
@@ -955,6 +1244,10 @@ class Handler(BaseHTTPRequestHandler):
                 _jobs().cleanup_expired(self.root)
                 jobs = _jobs().list_jobs(200)
                 return self._json({"jobs": [j for j in jobs if j.get("kind") == "standalone"]})
+            if path == "/api/trash":
+                with _TRASH_LOCK:
+                    cleanup_trash(self.root)
+                    return self._json({"items": list_trash(self.root)})
             if path.startswith("/api/jobs/"):
                 tail = path[len("/api/jobs/"):].strip("/").split("/")
                 jid = tail[0]
@@ -1048,6 +1341,25 @@ class Handler(BaseHTTPRequestHandler):
                 except _jobs().JobQueueFull as exc:
                     return self._error(str(exc), 429)
                 return self._json({"id": job_id}, 202)
+
+            if path == "/api/notes/trash":
+                with _TRASH_LOCK:
+                    result = trash_note(self.root,
+                                        payload.get("course") or "",
+                                        payload.get("file") or "")
+                return self._json(result, 201)
+
+            if path.startswith("/api/trash/") and path.endswith("/restore"):
+                item_id = path[len("/api/trash/"):-len("/restore")].strip("/")
+                with _TRASH_LOCK:
+                    result = restore_trash_note(self.root, item_id)
+                return self._json(result)
+
+            if path.startswith("/api/trash/") and path.endswith("/delete"):
+                item_id = path[len("/api/trash/"):-len("/delete")].strip("/")
+                with _TRASH_LOCK:
+                    result = permanently_delete_trash_note(self.root, item_id)
+                return self._json(result)
 
             if path == "/api/courses":
                 info = add_course(
@@ -1508,6 +1820,8 @@ def main(argv=None):
     try:
         _jobs().init(root)
         _jobs().cleanup_expired(root)
+        with _TRASH_LOCK:
+            cleanup_trash(root)
     except Exception as exc:                        # noqa: BLE001
         print("⚠️  任务系统初始化失败（界面浏览仍可用）：%s" % exc)
 
