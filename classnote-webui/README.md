@@ -110,6 +110,12 @@ AI 总结默认关闭。启用后会将转写文本发送到 DeepSeek，可能�
 
 笔记正文上方的「移入回收站」只移动 Markdown 文件。原音频和转写稿保留原路径，回收站默认保留 30 天；期间可以恢复笔记，恢复后不会再按原期限清理。用户选择立即永久删除或到期后，程序才会尝试一并删除精确关联的音频与转写文件。只按 Markdown frontmatter 的「来源」和对应课程目录关联；来源不明确、文件在回收站期间发生变化，或仍被其它笔记/回收站项目引用时，程序会保留该源文件。
 
+### API Key 设置
+
+左侧「AI 与 API 设置」可粘贴并保存 DeepSeek API Key。Web UI 使用 Windows 当前用户 DPAPI 加密，密文放在 `%LOCALAPPDATA%\classnote\`，不写入仓库、项目 `.env`、任务日志或接口响应；页面可以删除这份本机 Key。已有 `.env` / `DEEPSEEK_API_KEY` 仍可作为备用配置。
+
+「测试连接」只向配置的 HTTPS API 地址发送 `GET /models`，校验认证并确认项目当前配置的模型 ID 在返回列表里；不发送录音或转写稿，不触发总结/计费请求。DeepSeek 的模型列表接口定义见[官方 API 文档](https://api-docs.deepseek.com/zh-cn/api/list-models/)。
+
 ## 新建课程
 
 「处理新录音」面板下面有个折叠的「新建课程」，填 id / 课程名 / 语言即可。
@@ -141,6 +147,10 @@ id 规则：小写字母开头，只用小写字母、数字、连字符，2–3
 | POST | `/api/notes/trash` | 移入课程笔记 `{course, file}`，只移动 Markdown |
 | POST | `/api/trash/<id>/restore` | 恢复 Markdown 并取消到期删除 |
 | POST | `/api/trash/<id>/delete` | 立即永久删除笔记及安全确认的关联源文件 |
+| GET | `/api/settings` | API Key 配置状态（不返回 Key）与当前模型 |
+| POST | `/api/settings/api-key` | DPAPI 加密保存 `{apiKey}` |
+| POST | `/api/settings/api-key/delete` | 删除当前用户本机保存的 Key |
+| POST | `/api/settings/test-connection` | `GET /models` 认证及模型可用性检查 |
 
 > ⚠️ **测接口别用 PowerShell 5.1 的 `Invoke-WebRequest`** ——
 > 它会把 UTF-8 中文 body 编码坏，服务端收到非法 JSON 回 400，看起来像接口坏了。

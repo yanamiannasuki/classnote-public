@@ -56,6 +56,8 @@ import threading
 import time
 import uuid
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+
 __all__ = [
     "submit",
     "status",
@@ -551,7 +553,7 @@ def _wait_process(record, proc, timeout_sec, label):
                                % (label, timeout_sec))
 
 
-def _child_env():
+def _child_env(root=None, include_api_key=False):
     """流水线子进程的环境变量。
 
     转写/整理脚本会打印 ✅⚠️ 这类 emoji，按系统默认编码（cp936/GBK）写日志会
@@ -561,6 +563,13 @@ def _child_env():
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUNBUFFERED"] = "1"
+    if root and include_api_key:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import secrets_store
+        api_key = secrets_store.load_api_key()
+        if api_key:
+            env["CLASSNOTE_UI_API_KEY"] = api_key
     return env
 
 
@@ -574,7 +583,7 @@ def _run_command(record, cmd, timeout_sec, label):
     _append_log(log_abs, "")
     _append_log(log_abs, "$ " + _command_line(cmd))
 
-    env = _child_env()
+    env = _child_env(record.get("_root"), include_api_key=(label == "整理"))
 
     with io.open(log_abs, "ab") as log_handle:
         try:
@@ -1507,8 +1516,13 @@ def _summarize_standalone(record, transcript_path):
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
     import summarize
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import secrets_store
     dotenv, dotenv_path = summarize.load_project_dotenv()
-    api_key, _source = summarize.resolve_api_key(None, dotenv, dotenv_path)
+    api_key = secrets_store.load_api_key()
+    if not api_key:
+        api_key, _source = summarize.resolve_api_key(None, dotenv, dotenv_path)
     if not api_key:
         raise RuntimeError("尚未配置 DeepSeek API Key；可关闭 AI 总结后仅获取转写稿")
     model, _ = summarize.resolve_setting(None, "DEEPSEEK_MODEL", dotenv,

@@ -358,12 +358,17 @@ def load_project_dotenv():
 
 
 def resolve_api_key(cli_key, dotenv=None, dotenv_path=None):
-    """按优先级查找 API Key：命令行 > .env > 环境变量。
+    """按优先级查找 API Key：命令行 > Web UI 本机密钥 > .env > 环境变量。
 
     返回 (key, 来源说明)。找不到时 key 为 None。
     """
     if cli_key:
         return cli_key, "命令行参数"
+
+    # Web UI 从 Windows 当前用户 DPAPI 密钥库读取后，只注入当前子进程环境；
+    # 明文不会写入 .env、命令行参数或任务日志。
+    if os.environ.get("CLASSNOTE_UI_API_KEY"):
+        return os.environ["CLASSNOTE_UI_API_KEY"], "Web UI 本机加密设置"
 
     if dotenv is None:
         dotenv, dotenv_path = load_project_dotenv()

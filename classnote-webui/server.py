@@ -53,6 +53,7 @@
 """
 import argparse
 import datetime
+import ipaddress
 import io
 import json
 import os
@@ -65,6 +66,8 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1100,6 +1103,96 @@ def cleanup_trash(root):
             continue
 
 
+def _deepseek_settings(root):
+    """读取当前项目实际配置的 DeepSeek 模型和基础 URL，不包含密钥。"""
+    module = _jobs()._import_summarize(root)
+    dotenv, dotenv_path = module.load_project_dotenv()
+    _defaults, _courses = module.parse_courses_yaml(os.path.join(root, "courses.yaml"))
+    model, _model_source = module.resolve_setting(
+        None, "DEEPSEEK_MODEL", dotenv, module.DEFAULT_MODEL,
+        project_value=_defaults.get("summary_model"))
+    base_url, _url_source = module.resolve_setting(
+        None, "DEEPSEEK_BASE_URL", dotenv, module.DEFAULT_BASE_URL)
+    return model, base_url, dotenv, dotenv_path
+
+
+def _get_api_key(root, dotenv=None, dotenv_path=None):
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import secrets_store
+    saved = secrets_store.load_api_key()
+    if saved:
+        return saved, "本机加密保存"
+    module = _jobs()._import_summarize(root)
+    return module.resolve_api_key(None, dotenv, dotenv_path)
+
+
+def api_settings_status(root):
+    model, _base, dotenv, dotenv_path = _deepseek_settings(root)
+    key, source = _get_api_key(root, dotenv, dotenv_path)
+    return {"apiKeyConfigured": bool(key),
+            "apiKeySource": source or "未配置",
+            "model": model}
+
+
+def test_deepseek_connection(root):
+    """仅 GET /models：验证认证和当前配置模型是否可用，不发送用户文本。"""
+    model, base_url, dotenv, dotenv_path = _deepseek_settings(root)
+    key, _source = _get_api_key(root, dotenv, dotenv_path)
+    if not key:
+        raise ValueError("请先保存 API Key，或配置 .env / DEEPSEEK_API_KEY")
+    parsed = urllib.parse.urlsplit(base_url)
+    if (parsed.scheme.lower() != "https" or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query or parsed.fragment):
+        raise ValueError("DeepSeek API 地址必须是 HTTPS 地址")
+    hostname = parsed.hostname.rstrip(".").lower()
+    if hostname in ("localhost",) or hostname.endswith((".localhost", ".local")):
+        raise ValueError("为保护 API Key，连接测试不接受本机或 .local 地址")
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        address = None
+    if address is not None and not address.is_global:
+        raise ValueError("为保护 API Key，连接测试不接受私有或本机 IP 地址")
+    url = base_url.rstrip("/") + "/models"
+    request = urllib.request.Request(
+        url, headers={"Authorization": "Bearer " + key,
+                      "Accept": "application/json"}, method="GET")
+    try:
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        with opener.open(request, timeout=20) as response:
+            if response.status != 200:
+                raise RuntimeError("模型列表请求失败（HTTP %d）" % response.status)
+            raw = response.read(1024 * 1024 + 1)
+    except urllib.error.HTTPError as exc:
+        reasons = {401: "API Key 未通过认证",
+                   403: "账号没有访问模型列表的权限",
+                   404: "模型列表接口不存在，请检查 API 地址",
+                   429: "请求频率受限，请稍后重试"}
+        raise RuntimeError("%s（HTTP %d）" % (reasons.get(exc.code, "连接测试失败"), exc.code)) from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", None)
+        detail = str(reason) if reason else type(exc).__name__
+        raise RuntimeError("无法连接 DeepSeek API：%s" % detail) from None
+    if len(raw) > 1024 * 1024:
+        raise RuntimeError("模型列表响应超过安全上限")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        models = [entry.get("id") for entry in payload.get("data", [])
+                  if isinstance(entry, dict) and isinstance(entry.get("id"), str)]
+    except (UnicodeDecodeError, ValueError, AttributeError):
+        raise RuntimeError("模型列表响应格式无效") from None
+    return {"authenticated": True, "model": model,
+            "modelAvailable": model in models,
+            "availableModels": models}
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Don't forward the bearer key to a host returned by an HTTP redirect."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def linked_notes(root, body):
     """找出正文里用 [[...]] 或 [文本](文件.md) 引用的其它笔记名。"""
     names = set()
@@ -1248,6 +1341,8 @@ class Handler(BaseHTTPRequestHandler):
                 with _TRASH_LOCK:
                     cleanup_trash(self.root)
                     return self._json({"items": list_trash(self.root)})
+            if path == "/api/settings":
+                return self._json(api_settings_status(self.root))
             if path.startswith("/api/jobs/"):
                 tail = path[len("/api/jobs/"):].strip("/").split("/")
                 jid = tail[0]
@@ -1341,6 +1436,22 @@ class Handler(BaseHTTPRequestHandler):
                 except _jobs().JobQueueFull as exc:
                     return self._error(str(exc), 429)
                 return self._json({"id": job_id}, 202)
+
+            if path == "/api/settings/api-key":
+                if HERE not in sys.path:
+                    sys.path.insert(0, HERE)
+                import secrets_store
+                secrets_store.save_api_key(payload.get("apiKey"))
+                return self._json({"saved": True})
+
+            if path == "/api/settings/api-key/delete":
+                if HERE not in sys.path:
+                    sys.path.insert(0, HERE)
+                import secrets_store
+                return self._json({"deleted": secrets_store.delete_api_key()})
+
+            if path == "/api/settings/test-connection":
+                return self._json(test_deepseek_connection(self.root))
 
             if path == "/api/notes/trash":
                 with _TRASH_LOCK:

@@ -317,6 +317,8 @@
   }
   .nc-form .go:disabled{opacity:.4;cursor:default;}
   .newcourse .process-note{font-size:11.5px;line-height:1.55;margin-top:8px;}
+  .api-setting-note{font-size:11.5px;color:var(--ink-3);line-height:1.55;margin:8px 0;}
+  .api-setting-status{font-size:12px;color:var(--ink-2);line-height:1.5;}
 
   /* ---------- 讲次刻度尺（唯一"大胆"的地方） ---------- */
   .rail{
@@ -539,6 +541,20 @@
       <p class="process-note" id="newCourseNote">
         会建目录、复制提示词模板、在 <code>courses.yaml</code> 登记。已存在的 id 会被拒绝。
       </p>
+    </details>
+
+    <details class="newcourse" id="apiSettingsBox">
+      <summary>AI 与 API 设置</summary>
+      <div class="nc-form">
+        <label for="apiKeyInput">DeepSeek API Key</label>
+        <input id="apiKeyInput" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 API Key；保存后不会再次显示">
+        <button class="go" id="saveApiKeyBtn" type="button">加密保存</button>
+        <button class="go" id="testApiBtn" type="button">测试连接</button>
+        <button class="go" id="deleteApiKeyBtn" type="button">删除本机保存的 Key</button>
+      </div>
+      <p class="api-setting-note">Key 使用 Windows 当前用户 DPAPI 加密，保存在用户目录，不写入项目、任务日志或 Git。连接测试只读取模型列表，检查认证及当前模型是否可用，不发送音频/转写内容，也不会创建总结请求。</p>
+      <p class="api-setting-status" id="apiKeyStatus">正在读取 API 设置…</p>
+      <p class="api-setting-status" id="apiTestStatus"></p>
     </details>
   </aside>
 
@@ -1024,6 +1040,48 @@ async function refreshTrash(){
   }catch(e){$('trashItems').innerHTML='<p class="err">回收站读取失败：'+esc(e.message)+'</p>';}
 }
 
+async function refreshApiSettings(){
+  try{
+    const r=await fetch('/api/settings'); const d=await r.json();
+    if(!r.ok || d.error) throw new Error(d.error||'读取失败');
+    $('apiKeyStatus').textContent=(d.apiKeyConfigured?'API Key 已配置':'尚未配置 API Key')
+      +'（来源：'+d.apiKeySource+'；当前模型：'+d.model+'）。明文不会从服务端读回。';
+  }catch(e){$('apiKeyStatus').textContent='API 设置读取失败：'+e.message;}
+}
+
+async function saveApiKey(){
+  const input=$('apiKeyInput'); const value=input.value.trim();
+  if(!value){$('apiTestStatus').textContent='请先粘贴 API Key。';return;}
+  $('saveApiKeyBtn').disabled=true; $('apiTestStatus').textContent='正在加密保存…';
+  try{
+    const r=await fetch('/api/settings/api-key',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({apiKey:value})});
+    const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'保存失败');
+    input.value=''; $('apiTestStatus').textContent='已加密保存。'; await refreshApiSettings();
+  }catch(e){$('apiTestStatus').textContent='保存失败：'+e.message;}
+  finally{$('saveApiKeyBtn').disabled=false;}
+}
+
+async function deleteApiKey(){
+  if(!confirm('删除当前 Windows 用户本机保存的 DeepSeek API Key？项目 .env 或环境变量中的 Key 不会被删除。')) return;
+  try{
+    const r=await fetch('/api/settings/api-key/delete',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
+    const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'删除失败');
+    $('apiTestStatus').textContent=d.deleted?'本机保存的 Key 已删除。':'本机没有保存的 Key。'; await refreshApiSettings();
+  }catch(e){$('apiTestStatus').textContent='删除失败：'+e.message;}
+}
+
+async function testApiConnection(){
+  const btn=$('testApiBtn'); btn.disabled=true; $('apiTestStatus').textContent='正在读取 DeepSeek 模型列表（不发送文本）…';
+  try{
+    const r=await fetch('/api/settings/test-connection',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
+    const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'连接测试失败');
+    $('apiTestStatus').textContent=d.modelAvailable
+      ?'认证通过，模型 '+d.model+' 可用。可用模型：'+d.availableModels.join('、')
+      :'认证通过，但配置模型 '+d.model+' 不在可用列表中。可用模型：'+d.availableModels.join('、');
+  }catch(e){$('apiTestStatus').textContent='连接测试失败：'+e.message;}
+  finally{btn.disabled=false;}
+}
+
 function renderJob(j){
   const box = $('jobBox');
   box.hidden = false;
@@ -1213,6 +1271,9 @@ async function createCourse(){
 }
 
 function wireProcess(){
+  $('saveApiKeyBtn').addEventListener('click', saveApiKey);
+  $('deleteApiKeyBtn').addEventListener('click', deleteApiKey);
+  $('testApiBtn').addEventListener('click', testApiConnection);
   $('standaloneStart').addEventListener('click', startStandalone);
   const toggle = $('toggleProcess');
   toggle.addEventListener('click', () => {
@@ -1260,6 +1321,7 @@ document.addEventListener('keydown', e => {
   wireProcess();
   refreshStandalone();
   refreshTrash();
+  refreshApiSettings();
   setInterval(refreshStandalone, 10000);
   setInterval(refreshTrash, 30000);
   try{
