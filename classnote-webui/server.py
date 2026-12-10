@@ -2020,12 +2020,16 @@ def main(argv=None):
     root = os.path.abspath(args.root) if args.root else _detect_default_root()
     if root is None:
         print("❌ 没能自动判断 classnote 项目根目录在哪。")
-        print("   请显式指定：--root <包含 data/ 的目录>")
+        print("   请显式指定：--root <classnote 项目根目录>")
         print("   例如： python server.py --root ..\\classnote")
         return 1
-    if not os.path.isdir(os.path.join(root, "data")):
-        print("❌ 这个目录下没有 data/：%s" % root)
-        print("   用 --root 指向 classnote 项目根目录。")
+    # ★ 不能用「有没有 data/」判断项目根：全新 clone 的公开仓库里没有 data/
+    #   （那是个人数据），第一次运行之前 data/ 本来也不存在。
+    #   判据与 _detect_default_root() 保持一致，否则 README 写的首启命令
+    #   （server.py --root ..\classnote）在干净仓库上会直接失败。
+    if not _looks_like_project_root(root):
+        print("❌ 这个目录看起来不是 classnote 项目根：%s" % root)
+        print("   需要有 src/summarize.py 或 courses.example.yaml（data/ 可以还没有）。")
         return 1
 
     Handler.root = root

@@ -177,6 +177,50 @@ def test_main_without_root_and_no_layout_fails_clearly(server, monkeypatch, tmp_
     assert server.main(["--port", "8799"]) == 1
 
 
+def test_main_accepts_root_without_data_dir(server, monkeypatch, tmp_path):
+    """**全新 clone 没有 data/ 也必须能启动。**
+
+    回归：`main()` 曾经硬校验 `--root` 下有没有 `data/`，而公开仓库出于隐私
+    不含 `data/`，导致"照 README 第一次启动就失败"。
+    判据应和 `_detect_default_root()` 一致：看核心代码/配置，而不是个人数据。
+    """
+    root = tmp_path / "classnote"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "summarize.py").write_text("# 占位\n", encoding="utf-8")
+    assert not (root / "data").exists(), "前提：这个场景没有 data/"
+
+    class _FakeHTTPD:
+        def __init__(self, addr, handler):
+            self.addr = addr
+            self.handler = handler
+
+        def serve_forever(self):
+            return None
+
+        def server_close(self):
+            return None
+
+    monkeypatch.setattr(server, "_existing_instance", lambda h, p: False)
+    monkeypatch.setattr(server, "_port_occupied", lambda h, p: False)
+    monkeypatch.setattr(server, "ThreadingHTTPServer", _FakeHTTPD)
+    monkeypatch.setattr(server, "open_browser_later", lambda *a, **k: True)
+
+    jobs_mod = server._jobs()
+    saved = (server.Handler.root, jobs_mod._STATE_ROOT, jobs_mod._STATE_LOADED)
+    try:
+        assert server.main(["--root", str(root), "--port", "8799"]) == 0
+        assert server.Handler.root == str(root)
+    finally:
+        server.Handler.root, jobs_mod._STATE_ROOT, jobs_mod._STATE_LOADED = saved
+
+
+def test_main_rejects_non_project_root(server, tmp_path):
+    """空目录不是项目根：要明确报错退出，不能起一个空服务。"""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert server.main(["--root", str(empty), "--port", "8799"]) == 1
+
+
 # ---------------------------------------------------------------------------
 # 只监听 loopback
 # ---------------------------------------------------------------------------

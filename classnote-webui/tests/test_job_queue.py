@@ -56,7 +56,7 @@ def project(tmp_path):
 
 
 @pytest.fixture
-def clean(jobs_mod, project):
+def clean(jobs_mod, project, monkeypatch):
     """每个测试前把模块状态清干净（worker 线程是全局的，只启动一次）。
 
     ★ 为什么还要"存旧值、测完还原"：`_STATE_ROOT` / `_STATE_LOADED` 是模块级
@@ -64,6 +64,13 @@ def clean(jobs_mod, project):
       删了；如果后面的测试不小心触发一次 `_persist()`，就会往一个已删除的
       目录里写 → 在慢磁盘/杀毒环境下很可能抛 WinError 5/32，
       表现为"单跑绿、全套红"这种忽隐忽现的问题。
+
+    ★ 为什么在这里放掉模型预检：本文件测的是**队列状态机**，不是模型文件。
+      新加的模型完整性预检要求 `models/faster-whisper-<id>/` 里有完整的
+      model.bin（large-v3 要求数 GB），临时项目根里不可能真放一份 ——
+      不 mock 就会让 11 个队列用例全部因为 "Whisper 模型尚未完整下载" 而红。
+      模型预检本身的行为由它自己的用例覆盖（见 test_runtime_model.py），
+      这里 mock 掉只是把两个关注点分开，不放宽任何队列断言。
     """
     def drain():
         while True:
@@ -72,6 +79,8 @@ def clean(jobs_mod, project):
                 jobs_mod._QUEUE.task_done()
             except queue.Empty:
                 return
+
+    monkeypatch.setattr(jobs_mod, "_model_complete", lambda *a, **k: True)
 
     saved_root = jobs_mod._STATE_ROOT
     saved_loaded = jobs_mod._STATE_LOADED
