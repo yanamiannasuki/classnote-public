@@ -258,6 +258,29 @@ def _append_log(log_abs, message):
         pass
 
 
+def _log_tail_hint(log_abs, max_lines=3, max_chars=300):
+    """取任务日志的最后几行，用来补充子进程失败的原因。
+
+    ★ 为什么需要：子进程失败时原来只写「返回码 N，详见日志」，
+      而前端的 explainTaskError() 靠关键词（ffmpeg / cuda / 401 / 402 /
+      429 / winerror 32…）给下一步建议 —— 笼统文案一个关键词都不含，
+      于是"错误说明"功能对**最常见的失败类型**实际上永远不会触发。
+      把日志尾巴拼进错误信息后，用户直接看到真实原因，前端也能命中规则。
+
+    日志可能很大，只读尾部 8 KiB；读不到就返回空串（不影响主错误）。
+    """
+    try:
+        size = os.path.getsize(log_abs)
+        with io.open(log_abs, "rb") as fh:
+            fh.seek(max(0, size - 8 * 1024))
+            text = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    tail = " | ".join(lines[-max_lines:])
+    return tail[-max_chars:]
+
+
 def _command_line(cmd):
     """把命令拼成一行便于复制粘贴的文本（含空格的参数加引号）。"""
     parts = []
@@ -1412,8 +1435,10 @@ def _run_job(record):
     ]
     returncode = _run_command(record, transcribe_cmd, TRANSCRIBE_TIMEOUT_SEC, "转写")
     if returncode != 0:
-        raise RuntimeError("转写失败（返回码 %d），详见 %s"
-                           % (returncode, record["logFile"]))
+        hint = _log_tail_hint(record["_logAbs"])
+        raise RuntimeError("转写失败（返回码 %d），详见 %s%s"
+                           % (returncode, record["logFile"],
+                              ("。最后输出：%s" % hint) if hint else ""))
     missing = [p for p in (txt_path, srt_path, json_path)
                if not os.path.isfile(p)]
     if missing:
@@ -1472,8 +1497,10 @@ def _run_job(record):
     ]
     returncode = _run_command(record, summarize_cmd, SUMMARIZE_TIMEOUT_SEC, "整理")
     if returncode != 0:
-        raise RuntimeError("整理失败（返回码 %d），详见 %s"
-                           % (returncode, record["logFile"]))
+        hint = _log_tail_hint(record["_logAbs"])
+        raise RuntimeError("整理失败（返回码 %d），详见 %s%s"
+                           % (returncode, record["logFile"],
+                              ("。最后输出：%s" % hint) if hint else ""))
 
     # summarize.py 按「转写稿 stem + _笔记.md」命名，但它会去掉 stem 末尾的
     # 「_带时间戳 / _ts」辅助后缀（见 summarize.py 的 stem = re.sub(...)），
@@ -1839,6 +1866,39 @@ def submit_standalone(root, audio_path, language="auto", ai_summary=False, model
     return job_id
 
 
+def _audit_log(root, text):
+    """把清理/拒绝动作记到 logs/webui-cleanup.log（失败就算了，不影响主流程）。"""
+    try:
+        folder = os.path.join(root, "logs")
+        os.makedirs(folder, exist_ok=True)
+        with io.open(os.path.join(folder, "webui-cleanup.log"), "a",
+                     encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (_now_str(), text))
+    except OSError:
+        pass
+
+
+def _task_dir_owned(root, job_id, task_dir):
+    """判断 task_dir 是不是**这个任务自己的**目录：`<root>/.cache/standalone/<job_id>`。
+
+    ★ 为什么必须校验：任务目录的绝对路径来自状态文件（jobs-state.json）。
+      状态文件可能被改坏、项目可能被整体搬到别的路径（旧绝对路径残留）——
+      只做 `rmtree` 而不校验归属的话，清理器就会递归删除项目外的任意目录，
+      或者删掉 `<root>/data` 这种课程笔记目录（真实的数据丢失）。
+
+    判据用 realpath 比较，并要求最终路径不是符号链接：
+      符号链接可以让"看起来在 .cache 里"的路径指向别处。
+    """
+    if not root or not task_dir or not job_id:
+        return False
+    expected = os.path.realpath(
+        os.path.join(root, ".cache", "standalone", str(job_id)))
+    raw = os.path.abspath(str(task_dir))
+    if os.path.islink(raw):
+        return False
+    return os.path.realpath(raw) == expected
+
+
 def cleanup_expired(root):
     """清理超过 30 天的独立任务与未认领上传缓存。"""
     root = os.path.abspath(str(root))
@@ -1856,17 +1916,38 @@ def cleanup_expired(root):
             if expired:
                 expired_records.append((job_id, record))
     for job_id, record in expired_records:
-        try:
-            shutil.rmtree(record.get("_taskDir") or "")
-        except OSError:
-            continue
+        task_dir = record.get("_taskDir")
+        root_rec = record.get("_root") or root
+        # ★ 只删「本任务自己的目录」。见 _task_dir_owned 的注释：
+        #   状态文件陈旧/损坏时，未校验的 rmtree 会删到项目外或 data/。
+        if task_dir and _task_dir_owned(root_rec, job_id, task_dir):
+            try:
+                shutil.rmtree(task_dir)
+            except FileNotFoundError:
+                # 目录本来就不在了（用户手工清过缓存 / 项目搬迁）——
+                # 这视作"已清理"，不能把记录永远留在列表里。
+                pass
+            except OSError:
+                # 真被占用（Windows 上常见）：保留记录，下轮再试
+                continue
+        elif task_dir:
+            _audit_log(root_rec,
+                       "拒绝清理不属于任务 %s 的目录：%s" % (job_id, task_dir))
         with _LOCK:
             if _JOBS.get(job_id) is record:
                 del _JOBS[job_id]
                 changed = True
     standalone = os.path.join(root, ".cache", "standalone")
     if os.path.isdir(standalone):
+        # ★ 正在跑的任务目录不参与"孤儿扫描"：
+        #   扫描只按目录 mtime 判断，而运行中的任务目录 mtime 也可能很旧
+        #   （长时间转写不写文件），不能因为"看着旧"就把人家的活儿删了。
+        with _LOCK:
+            active_ids = {jid for jid, rec in _JOBS.items()
+                          if rec.get("state") in (STATE_QUEUED, STATE_RUNNING)}
         for name in os.listdir(standalone):
+            if name in active_ids:
+                continue
             path = os.path.join(standalone, name)
             try:
                 if os.path.isdir(path) and os.path.getmtime(path) <= cutoff:
@@ -1898,11 +1979,16 @@ def delete_job(job_id):
         if not task_dir:
             return False
         root = record["_root"]
-        if os.path.commonpath([root, os.path.abspath(task_dir)]) != root:
+        # ★ 只允许删「这个任务自己的 .cache/standalone/<id>」。
+        #   原来只校验"在项目根内"，于是状态文件被改成 <root>/data 时
+        #   会递归删掉课程笔记、原音频和转写稿。
+        if not _task_dir_owned(root, job_id, task_dir):
             return False
         del _JOBS[job_id]
     try:
         shutil.rmtree(task_dir)
+    except FileNotFoundError:
+        pass                                   # 目录已不在 → 删除成功
     except OSError:
         with _LOCK:
             _JOBS[job_id] = record
@@ -1924,6 +2010,13 @@ def retry_job(job_id):
         course_id = record.get("courseId")
         ai_summary = record.get("_aiSummary", False)
         model = record.get("_model")
+        # ★ 只有**内建模型 id** 才能作为显式 model 传回去。
+        #   如果课程配置写的是路径形式（如 models/faster-whisper-custom），
+        #   记录里的 _model 就是这个路径；再当"显式 model"传会被
+        #   _validate_task_model 的"不在支持列表"检查拒绝，导致重试必然失败。
+        #   路径形式本来就由 courses.yaml 的 defaults 解析，传 None 即可复现原行为。
+        if model and model not in {item["id"] for item in WHISPER_MODEL_CATALOG}:
+            model = None
     if kind == "standalone":
         return submit_standalone(root, audio_path, language, ai_summary, model)
     return submit(root, audio_path, course_id, language, model)
@@ -1966,7 +2059,9 @@ def cancel(job_id):
         record = _JOBS.get(job_id)
         if record is None:
             return False
-        if record["state"] in TERMINAL_STATES:
+        if record["state"] in TERMINAL_STATES or record["state"] == STATE_INTERRUPTED:
+            # interrupted 是"重启后已中断"的终态：没有执行线程在跑，
+            # 受理取消只会让页面永远显示"正在取消…"。重试才是它该走的路。
             return False
         if record["_cancel"].is_set():
             return True                          # 已经请求过，重复调用无害

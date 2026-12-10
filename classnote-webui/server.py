@@ -218,9 +218,14 @@ def read_frontmatter(text):
                 if not line.strip():
                     continue
                 if line.lstrip().startswith("- ") and key:
-                    meta.setdefault(key, [])
-                    if isinstance(meta[key], list):
-                        meta[key].append(line.lstrip()[2:].strip().strip('"'))
+                    # ★ 这里不能用 setdefault：如果 `来源:` 这一行先被解析成
+                    #   空字符串（summarize.py 合并多段录音时写的正是
+                    #   `来源:` + 换行 `  - 第1讲.txt` 这种格式），
+                    #   键已存在 → setdefault 不会覆盖 → 列表项全部丢弃。
+                    #   结果就是"多来源笔记的转写稿/音频永远关联不上"。
+                    if not isinstance(meta.get(key), list):
+                        meta[key] = []
+                    meta[key].append(line.lstrip()[2:].strip().strip('"'))
                     continue
                 if ":" in line:
                     k, v = line.split(":", 1)
@@ -1265,9 +1270,22 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _guard_token(self):
-        """写操作必须携带本地 token（防 CSRF 的核心手段）。"""
+        """写操作必须携带本地 token（防 CSRF 的核心手段）。
+
+        ★ 必须按 **bytes** 比较：`secrets.compare_digest` 对含非 ASCII 字符的
+          `str` 会抛 `TypeError`（HTTP 头按 latin-1 解码，`X-Classnote-Token: "\\xe9"`
+          这种就能触发）。该守卫在 do_POST 的 try 之外，异常会直接冒到框架层，
+          客户端只看到连接被重置、拿不到 403 JSON，日志里还刷一坨 traceback。
+          按字节比较后，非法令牌一律走正常的 403 分支。
+        """
         given = (self.headers.get("X-Classnote-Token") or "").strip()
-        if self.token and given and secrets.compare_digest(given, self.token):
+        try:
+            ok = bool(self.token and given) and secrets.compare_digest(
+                given.encode("utf-8", "surrogatepass"),
+                self.token.encode("utf-8", "surrogatepass"))
+        except (UnicodeError, TypeError, ValueError):
+            ok = False
+        if ok:
             return True
         self._error("缺少或错误的本地令牌", 403)
         return False
@@ -1376,9 +1394,18 @@ class Handler(BaseHTTPRequestHandler):
                     if not os.path.isfile(target):
                         return self._error("任务日志不存在或已清理", 404)
                     with open(target, "rb") as fh:
+                        # ★ 多读 4 字节并从字节边界回退：
+                        #   seek(size - 512K) 可能正好切在多字节 UTF-8 字符中间，
+                        #   用 errors="replace" 会在开头塞一个 U+FFFD（编码后 3 字节），
+                        #   导致响应体超过 512 KiB 上限且开头是乱码。
+                        #   这里按 ignore 丢弃残缺字符，再按字节上限从尾部裁剪。
                         fh.seek(max(0, os.path.getsize(target) - 512 * 1024))
-                        content = fh.read(512 * 1024).decode("utf-8", "replace")
+                        content = fh.read(512 * 1024 + 4).decode("utf-8", "ignore")
                     body = content.encode("utf-8")
+                    if len(body) > 512 * 1024:
+                        body = body[-512 * 1024:]
+                        # 裁剪后可能再次切坏字符：丢弃开头残缺字节
+                        body = body.decode("utf-8", "ignore").encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
@@ -1610,6 +1637,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._error("找不到: %s" % exc, 404)
         except KeyError as exc:
             return self._error("没有这个任务: %s" % exc, 404)
+        except FileExistsError as exc:
+            # 恢复笔记时原位置已有同名文件 —— 这是"冲突"，不是服务器内部错误。
+            return self._error(str(exc), 409)
         except ValueError as exc:
             return self._error(str(exc), 400)
         except Exception as exc:                        # noqa: BLE001
