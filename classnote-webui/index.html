@@ -1322,10 +1322,12 @@ function renderStandalone(jobs){
     const pct=j.state==='done'?100:Math.max(3,Math.round(((j.stepIndex||0)+(j.state==='running'?0.5:0))/(j.stepTotal||5)*100));
     const days=j.expiresAt?Math.max(0,Math.ceil((new Date(j.expiresAt).getTime()-Date.now())/86400000)):30;
     let downloads='';
-    Object.keys(j.outputs||{}).forEach(k=>{downloads+='<a href="/api/jobs/'+encodeURIComponent(j.id)+'/download?file='+encodeURIComponent(k)+'">下载'+({transcript:'转写稿',srt:'SRT',json:'JSON',summary:'AI 总结'}[k]||k)+'</a>';});
+    Object.keys(j.outputs||{}).forEach(k=>{downloads+='<a href="/api/jobs/'+encodeURIComponent(j.id)+'/download?file='+encodeURIComponent(k)+'">下载'+({transcript:'转写稿',srt:'SRT',json:'JSON',summary:'AI 总结'}[k]||esc(k))+'</a>';});
     downloads+='<a href="/api/jobs/'+encodeURIComponent(j.id)+'/download?file=audio">下载原音频</a>';
     let actions='';
-    if(['queued','running'].includes(j.state)) actions+='<button type="button" data-action="cancel">取消</button>';
+    if(['queued','running'].includes(j.state)) actions+= j.cancelRequested
+      ? '<button type="button" disabled>取消中…</button>'
+      : '<button type="button" data-action="cancel">取消</button>';
     if(['failed','interrupted'].includes(j.state)) actions+='<button type="button" data-action="retry">重试</button>';
     if(['done','failed','cancelled','interrupted'].includes(j.state)) actions+='<button type="button" data-action="delete">删除</button>';
     if(j.logFile) actions+='<a target="_blank" rel="noopener" href="/api/jobs/'+encodeURIComponent(j.id)+'/log">查看技术日志</a>';
@@ -1353,6 +1355,7 @@ const COURSE_STATE_TEXT = {queued:'排队中', running:'进行中', done:'完成
                            cancelled:'已取消', interrupted:'已中断'};
 const JOB_OUTPUT_LABELS = {note:'笔记', transcript:'转写稿', srt:'SRT', json:'JSON', summary:'AI 总结'};
 let coursePollTimer = null;
+let courseWasActive = false;
 const pendingJobActions = new Set();
 
 function renderCourseJobs(jobs){
@@ -1368,7 +1371,7 @@ function renderCourseJobs(jobs){
     let downloads = '';
     Object.keys(j.outputs || {}).forEach(k => {
       downloads += '<a href="/api/jobs/' + encodeURIComponent(j.id) + '/download?file=' + encodeURIComponent(k)
-        + '">下载' + (JOB_OUTPUT_LABELS[k] || k) + '</a>';
+        + '">下载' + (JOB_OUTPUT_LABELS[k] || esc(k)) + '</a>';
     });
     if(j.state === 'done' && Object.keys(j.outputs || {}).length)
       downloads += '<a href="/api/jobs/' + encodeURIComponent(j.id) + '/export">导出结果包（不含原音频）</a>';
@@ -1423,14 +1426,24 @@ async function courseJobAction(id, action, btn){
 async function refreshCourseJobs(){
   try{
     const r = await fetch('/api/jobs?kind=course&limit=50');
+    // ★ 接口报错（500、{error} 等）不能静默当成"暂无任务"：先查 r.ok。
+    if(!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
+    if(d.error) throw new Error(d.error);
     const jobs = d.jobs || [];
     renderCourseJobs(jobs);
     if(coursePollTimer){ clearTimeout(coursePollTimer); coursePollTimer = null; }
-    if(jobs.some(j => j.state === 'queued' || j.state === 'running')){
-      coursePollTimer = setTimeout(refreshCourseJobs, 2000);
-    }
-  }catch(_){ $('courseTasks').innerHTML = '<span class="err">读取课程任务失败</span>'; }
+    const active = jobs.some(j => j.state === 'queued' || j.state === 'running');
+    // 有活动任务刚结束：左侧课程/笔记列表可能多了新笔记，顺手刷新
+    if(courseWasActive && !active && typeof refreshCourses === 'function') refreshCourses();
+    courseWasActive = active;
+    if(active) coursePollTimer = setTimeout(refreshCourseJobs, 2000);
+  }catch(_){
+    // 瞬时失败不能永久停轮询：显示提示并在 5 秒后重试
+    $('courseTasks').innerHTML = '<span class="err">读取课程任务失败，稍后重试…</span>';
+    if(coursePollTimer){ clearTimeout(coursePollTimer); }
+    coursePollTimer = setTimeout(refreshCourseJobs, 5000);
+  }
 }
 
 async function createCourse(){

@@ -911,6 +911,38 @@ def _linked_source_files(root, course_dir, meta):
     return links
 
 
+def _audio_paths_for_sources(root, course_dir, meta):
+    """保守保护：某篇笔记引用了 stem，就把它在 audio/ 下同 stem 的所有音频都算"被引用"。
+
+    ★ 为什么需要：`_linked_source_files()` 登记回收站时只在"该课程 audio/ 下
+      恰好一个同 stem 音频"时才关联音频（为避免同名冲突误删）。如果之后用户
+      又放入同名不同扩展名的音频、或另一篇在库笔记引用了同 stem 的转写稿，
+      "唯一"条件不再成立 —— 此时若不保守保护，旧笔记永久删除时会把它的音频
+      当成"无人引用"而删掉。这里只要笔记仍引用该 stem，就把同 stem 音频全部保护。
+    """
+    protected = set()
+    if not isinstance(course_dir, str) or not course_dir:
+        return protected
+    stems = set()
+    for source in _source_names(meta):
+        stem, _ext = os.path.splitext(source)
+        if stem:
+            stems.add(stem)
+    if not stems:
+        return protected
+    audio_dir = os.path.join(root, "audio", course_dir)
+    try:
+        names = os.listdir(audio_dir)
+    except OSError:
+        return protected
+    for name in names:
+        stem, ext = os.path.splitext(name)
+        if stem in stems and ext.lower() in TRASH_SOURCE_EXTS:
+            protected.add(os.path.relpath(os.path.join(audio_dir, name), root)
+                          .replace(os.sep, "/"))
+    return protected
+
+
 def _trash_item_dir(root, item_id):
     if not re.fullmatch(r"[0-9a-f]{32}", str(item_id or "")):
         raise ValueError("回收站项目编号无效")
@@ -1039,12 +1071,27 @@ def _active_source_paths(root, exclude_trash_id=None):
                     with io.open(os.path.join(notes_dir, filename), encoding="utf-8") as fh:
                         meta, _ = read_frontmatter(fh.read())
                     active.update(x["path"] for x in _linked_source_files(root, course, meta))
+                    # 同 stem 音频保守保护（详见 _audio_paths_for_sources）
+                    active.update(_audio_paths_for_sources(root, course, meta))
                 except OSError:
                     continue
     for item in list_trash(root):
         if item.get("id") == exclude_trash_id:
             continue
         trashed.update(x.get("path") for x in item.get("linkedFiles", []) if x.get("path"))
+        # 回收站里的笔记正文也读「来源」，保守保护其同 stem 音频
+        try:
+            folder = _trash_item_dir(root, item.get("id"))
+            filename = item.get("filename")
+            course = item.get("course")
+            if isinstance(filename, str) and isinstance(course, str):
+                md = os.path.join(folder, os.path.basename(filename))
+                if os.path.isfile(md):
+                    with io.open(md, encoding="utf-8") as fh:
+                        meta, _ = read_frontmatter(fh.read())
+                    trashed.update(_audio_paths_for_sources(root, course, meta))
+        except (OSError, ValueError, TypeError):
+            continue
     return active, trashed
 
 
@@ -1162,6 +1209,13 @@ def test_deepseek_connection(root):
         address = None
     if address is not None and not address.is_global:
         raise ValueError("为保护 API Key，连接测试不接受私有或本机 IP 地址")
+    # ★ 非规范写法的 IP 字面量（`127.1`、`0x7f000001`、`2130706433`、`0177.0.0.1`）：
+    #   ipaddress 认不出来（address 为 None），但系统解析器可能当成本机/内网地址。
+    #   这里用"必须是带点的常规域名，且不是纯数字/0x 形式"把它们拒掉。
+    #   残余风险：真正解析到私网的域名（内网 DNS / DNS rebinding）需要 DNS 解析后
+    #   再校验 getaddrinfo，本轮未做 —— API 地址来自本地配置而非 HTTP 参数。
+    if "." not in hostname or re.fullmatch(r"[0-9x.]+", hostname):
+        raise ValueError("为保护 API Key，连接测试不接受本机或私有地址")
     url = base_url.rstrip("/") + "/models"
     request = urllib.request.Request(
         url, headers={"Authorization": "Bearer " + key,
@@ -1395,11 +1449,26 @@ class Handler(BaseHTTPRequestHandler):
                 root_abs = os.path.realpath(self.root)
                 if len(tail) == 2 and tail[1] == "log":
                     job = _jobs().status(jid)
+                    if not (job.get("logFile") or "").strip():
+                        # 还没登记日志（提交前/旧记录）：不存在，不是路径非法
+                        return self._error("任务日志不存在或已清理", 404)
                     target = os.path.realpath(os.path.join(root_abs, job.get("logFile") or ""))
-                    try:
-                        inside_root = os.path.commonpath([root_abs, target]) == root_abs
-                    except ValueError:
-                        inside_root = False
+                    # ★ 日志只可能放在 <root>/logs/（课程任务）或
+                    #   <root>/.cache/standalone/<id>/（单录音任务）。
+                    #   旧写法只校验"在项目根内"：状态文件被篡改成 logFile 指向
+                    #   .env / courses.yaml 时，这个接口会把它们读出来。
+                    #   同时拒绝 logs / .cache/standalone 本身是符号链接/Junction。
+                    inside_root = False
+                    for sub in ("logs", os.path.join(".cache", "standalone")):
+                        base = os.path.join(root_abs, sub)
+                        if os.path.realpath(base) != base:
+                            continue          # 目录被换成链接/Junction：不认
+                        try:
+                            if os.path.commonpath([base, target]) == base:
+                                inside_root = True
+                                break
+                        except ValueError:
+                            continue
                     if not inside_root:
                         return self._error("任务日志路径无效", 400)
                     if not os.path.isfile(target):
@@ -1484,8 +1553,17 @@ class Handler(BaseHTTPRequestHandler):
                     rel = allowed.get(kind)
                     if not rel:
                         return self._error("这个任务没有该下载文件", 404)
-                    target = os.path.abspath(os.path.join(self.root, rel))
-                    if os.path.commonpath([self.root, target]) != os.path.abspath(self.root):
+                    # ★ 与 /log、/export 一致：用 realpath + realpath(root) 校验。
+                    #   旧写法 abspath 会跟随符号链接/Junction 出项目；而且
+                    #   commonpath([self.root(可能相对), target(绝对)]) 会抛
+                    #   ValueError → 500。
+                    root_abs = os.path.realpath(self.root)
+                    target = os.path.realpath(os.path.join(root_abs, rel))
+                    try:
+                        inside = os.path.commonpath([root_abs, target]) == root_abs
+                    except ValueError:
+                        inside = False
+                    if not inside:
                         return self._error("下载路径无效", 400)
                     return self._serve_download(target)
                 return self._json(_jobs().status(jid))
@@ -1637,7 +1715,14 @@ class Handler(BaseHTTPRequestHandler):
 
             if path.startswith("/api/jobs/") and path.endswith("/delete"):
                 jid = path[len("/api/jobs/"):-len("/delete")].strip("/")
-                if not _jobs().delete_job(jid):
+                try:
+                    deleted = _jobs().delete_job(jid)
+                except OSError as exc:
+                    # 例如文件被 Windows 占用（WinError 32）："暂时删不掉"不是内部错误；
+                    # delete_job 失败时不会动任务记录，用户关掉占用程序后可直接重试。
+                    return self._error(
+                        "文件被占用或无法删除：%s（请关闭占用它的程序后重试）" % exc, 409)
+                if not deleted:
                     return self._error("任务正在运行，或不存在；只有已结束的任务可以删除", 409)
                 return self._json({"deleted": True})
 
