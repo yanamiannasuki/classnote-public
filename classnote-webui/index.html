@@ -102,6 +102,58 @@
     font-variant-numeric:tabular-nums;
   }
 
+  /* ---------- 左栏：工具入口（处理新录音 / 单录音 / 课程任务 / 回收站） ---------- */
+  .side h2.tools-title{margin-top:30px;}
+  .tools{list-style:none;margin:0 0 4px;padding:0;}
+  .tools li{margin:0;}
+  .tools button{
+    display:flex;
+    align-items:baseline;
+    gap:10px;
+    width:100%;
+    padding:7px 0 7px 11px;
+    margin-left:-11px;
+    color:var(--ink-2);
+    border-left:2px solid transparent;
+    line-height:1.4;
+    font-size:14px;
+  }
+  .tools button:hover{color:var(--ink);}
+  .tools button[aria-current="true"]{
+    color:var(--ink);
+    border-left-color:var(--ink);
+    font-weight:600;
+  }
+  .tools .n{
+    margin-left:auto;
+    padding-right:8px;
+    color:var(--ink-3);
+    font-size:12px;
+    font-weight:400;
+    font-variant-numeric:tabular-nums;
+  }
+  .tools .n:empty{display:none;}
+  /* 「处理新录音」是唯一的主行动按钮：保持原来的黑底白字，放在侧栏里更醒目 */
+  .tools .toggle{
+    display:block;
+    width:100%;
+    text-align:center;
+    margin:14px 0 12px;
+    padding:11px 12px;
+    font-size:14px;
+    line-height:1;
+    background:var(--ink);
+    color:var(--paper);
+    border:1px solid var(--ink);
+    transition:background-color .12s ease, color .12s ease;
+  }
+  .tools .toggle:hover{background:transparent;color:var(--ink);}
+  .tools .toggle[aria-current="true"]{
+    color:var(--paper);
+    border-left-color:var(--ink);
+    font-weight:600;
+  }
+
   /* ---------- 右栏：本讲大纲 ---------- */
   .outline{
     border-left:1px solid var(--rule-soft);
@@ -177,7 +229,45 @@
     white-space:nowrap;
     font-variant-numeric:tabular-nums;
   }
-  .head .tools{display:flex;align-items:baseline;gap:18px;}
+
+  /* ---------- 视图切换（课程 / 处理新录音 / 单录音 / 课程任务 / 回收站） ---------- */
+  .view[hidden]{display:none;}
+  .view-head{
+    display:flex;
+    align-items:baseline;
+    justify-content:space-between;
+    gap:24px;
+    margin-bottom:14px;
+  }
+  .view-head h1{
+    font-family:var(--serif);
+    font-size:28px;
+    font-weight:600;
+    margin:0;
+    line-height:1.3;
+  }
+  .view-note{
+    font-size:12.5px;
+    color:var(--ink-3);
+    line-height:1.65;
+    margin:0 0 20px;
+  }
+  .view-note code{font-size:.94em;background:#F1F1EC;padding:.05em .3em;}
+  .back{
+    font-size:13px;
+    color:var(--ink-2);
+    white-space:nowrap;
+    padding-bottom:2px;
+    border-bottom:1px solid transparent;
+    cursor:pointer;
+  }
+  .back:hover{color:var(--ink);border-bottom-color:var(--ink);}
+  /* 非课程视图：隐藏右侧大纲，主区变宽（>1240 的三栏收成两栏） */
+  body:not([data-view="course"]) .outline{display:none;}
+  body:not([data-view="course"]) .view{max-width:960px;}
+  @media (min-width:1241px){
+    body:not([data-view="course"]) .app{grid-template-columns:236px minmax(0,1fr);}
+  }
 
   /* ---------- 处理新录音 ---------- */
   .toggle{
@@ -190,13 +280,7 @@
     transition:background-color .12s ease, color .12s ease;
   }
   .toggle:hover{background:transparent;color:var(--ink);}
-  .toggle.open{background:transparent;color:var(--ink);}
-  .process{
-    border-top:1px solid var(--rule);
-    border-bottom:1px solid var(--rule);
-    padding:18px 0 16px;
-    margin:0 0 18px;
-  }
+  .process{padding:0;margin:0;}
   .process[hidden]{display:none;}
   .process-row{
     display:flex;
@@ -257,11 +341,16 @@
   }
   .jobbox .bar i{display:block;height:100%;background:var(--ink);width:0;transition:width .3s ease;}
   .jobbox .err{color:#8C2F1D;}
-  .standalone{border:1px solid var(--rule);padding:16px 18px;margin:18px 0 24px;background:#fff;}
-  .standalone h2{font:600 17px var(--serif);margin:0 0 4px;}
-  .standalone p{font-size:12.5px;color:var(--ink-3);margin:4px 0 12px;}
   .standalone-form{display:flex;gap:10px;align-items:center;flex-wrap:wrap;}
   .standalone-form input,.standalone-form select{font:inherit;font-size:13px;padding:7px;border:1px solid var(--rule);background:#fff;}
+  .standalone-form .go{
+    font-size:13.5px;
+    padding:7px 16px;
+    border:1px solid var(--ink);
+    background:var(--ink);
+    color:var(--paper);
+  }
+  .standalone-form .go:disabled{opacity:.4;cursor:default;}
   .standalone-tasks{display:grid;gap:10px;margin-top:16px;}
   .standalone-task{border-top:1px solid var(--rule-soft);padding-top:10px;font-size:13px;}
   .standalone-task .bar{height:3px;background:var(--rule);margin:6px 0;overflow:hidden;}
@@ -271,8 +360,6 @@
   .task-actions button:disabled{opacity:.5;cursor:default;text-decoration:none;}
   .task-actions button,.task-actions a{font-size:12px;color:var(--ink-2);text-decoration:underline;text-underline-offset:2px;}
   .task-actions button:hover,.task-actions a:hover{color:var(--ink);}
-  .trashbox{border-bottom:1px solid var(--rule);padding:4px 0 14px;margin:0 0 18px;font-size:13px;}
-  .trashbox summary{cursor:pointer;color:var(--ink-2);}
   .trash-item{border-top:1px solid var(--rule-soft);padding:10px 0;}
   .trash-item small{display:block;color:var(--ink-3);}
   .note-delete{font:inherit;font-size:12px;color:var(--ink-3);text-decoration:underline;text-underline-offset:3px;cursor:pointer;}
@@ -510,7 +597,7 @@
       padding:26px 22px 20px;
     }
     .main{padding:28px 22px 100px;}
-    .head h1{font-size:22px;}
+    .head h1,.view-head h1{font-size:22px;}
     .body{font-size:16px;line-height:1.85;}
     .rail{position:static;}
   }
@@ -519,13 +606,21 @@
   }
 </style>
 </head>
-<body>
+<body data-view="course">
 <div class="app">
   <aside class="side">
     <p class="wordmark">classnote</p>
     <p class="tagline">课堂录音转结构化笔记</p>
     <h2>课程</h2>
     <ul class="courses" id="courses"></ul>
+
+    <h2 class="tools-title">工具</h2>
+    <ul class="tools" id="toolNav">
+      <li><button class="toggle" id="toolProcess" type="button" data-view="process">处理新录音</button></li>
+      <li><button type="button" data-view="standalone">单录音处理<span class="n" id="toolStandaloneCount"></span></button></li>
+      <li><button type="button" data-view="tasks">课程任务<span class="n" id="toolTasksCount"></span></button></li>
+      <li><button type="button" data-view="trash">课程笔记回收站<span class="n" id="toolTrashCount"></span></button></li>
+    </ul>
 
     <details class="newcourse" id="newCourseBox">
       <summary>新建课程</summary>
@@ -569,17 +664,58 @@
   </aside>
 
   <main class="main">
-    <div class="head">
-      <h1 id="courseName">—</h1>
-      <div class="tools">
+    <section class="view" id="view-course">
+      <div class="head">
+        <h1 id="courseName">—</h1>
         <span class="counts" id="courseCounts"></span>
-        <button class="toggle" id="toggleProcess" type="button">处理新录音</button>
       </div>
-    </div>
 
-    <section class="standalone" aria-labelledby="standaloneTitle">
-      <h2 id="standaloneTitle">单录音处理</h2>
-      <p>独立于课程；音频、转写和总结保留 30 天，到期自动清理。选择 AI 总结会把转写文本发送到 DeepSeek 并产生 API 费用。</p>
+      <nav class="rail" id="rail" aria-label="讲次"></nav>
+
+      <article class="doc" id="doc">
+        <p class="empty">从左边选一门课。</p>
+      </article>
+    </section>
+
+    <section class="view" id="view-process" hidden>
+      <div class="view-head">
+        <h1>处理新录音</h1>
+        <button class="back" type="button" data-go-course>← 返回课程</button>
+      </div>
+      <p class="view-note">给课程新增一讲：粘贴本地音频路径，或把文件拖进下方区域。</p>
+      <div class="process">
+        <div class="process-row">
+          <label for="audioPath">音频路径</label>
+          <input id="audioPath" type="text" spellcheck="false"
+                 placeholder="D:\...\示例课程2.m4a   或直接拖文件进来">
+          <label for="courseSel">课程</label>
+          <select id="courseSel"></select>
+          <label for="langSel">语言</label>
+          <select id="langSel">
+            <option value="">跟随课程</option>
+            <option value="zh">中文 zh</option>
+            <option value="auto">自动 auto</option>
+            <option value="en">英文 en</option>
+          </select>
+          <label for="courseModel">Whisper 模型</label>
+          <select id="courseModel"><option value="">读取模型中…</option></select>
+          <button class="go" id="startBtn" type="button">开始处理</button>
+        </div>
+        <p class="process-note" id="processNote">
+          直接粘贴路径不会复制文件；拖进来则会先存到 <code>.cache/uploads/</code>。
+          处理过程会跑 GPU 转写和一次 API 整理，费用约 ¥0.1。
+        </p>
+        <div class="drop" id="dropZone">把音频文件拖到这里</div>
+        <div class="jobbox" id="jobBox" hidden></div>
+      </div>
+    </section>
+
+    <section class="view" id="view-standalone" hidden>
+      <div class="view-head">
+        <h1>单录音处理</h1>
+        <button class="back" type="button" data-go-course>← 返回课程</button>
+      </div>
+      <p class="view-note">独立于课程；音频、转写和总结保留 30 天，到期自动清理。选择 AI 总结会把转写文本发送到 DeepSeek 并产生 API 费用。</p>
       <div class="standalone-form">
         <input id="standaloneFile" type="file" accept="audio/*,.m4a,.mp3,.wav,.aac,.flac,.ogg,.opus,.amr">
         <select id="standaloneLang" aria-label="转写语言">
@@ -593,48 +729,23 @@
       <div class="standalone-tasks" id="standaloneTasks"><span class="loading">正在读取任务…</span></div>
     </section>
 
-    <details class="trashbox" id="trashBox">
-      <summary>课程笔记回收站（30 天后清理）</summary>
-      <div id="trashItems"><span class="loading">正在读取回收站…</span></div>
-    </details>
-
-    <section class="standalone" aria-labelledby="courseTasksTitle">
-      <h2 id="courseTasksTitle">课程任务</h2>
-      <p>任务记录保留 30 天，到期自动清理。清理只删任务记录、专属日志和临时工作目录，<strong>不会删除</strong>课程笔记、原音频或转写稿。进度按阶段估算，不是精确百分比。</p>
+    <section class="view" id="view-tasks" hidden>
+      <div class="view-head">
+        <h1>课程任务</h1>
+        <button class="back" type="button" data-go-course>← 返回课程</button>
+      </div>
+      <p class="view-note">任务记录保留 30 天，到期自动清理。清理只删任务记录、专属日志和临时工作目录，<strong>不会删除</strong>课程笔记、原音频或转写稿。进度按阶段估算，不是精确百分比。</p>
       <div class="standalone-tasks" id="courseTasks"><span class="loading">正在读取任务…</span></div>
     </section>
 
-    <section class="process" id="process" hidden>
-      <div class="process-row">
-        <label for="audioPath">音频路径</label>
-        <input id="audioPath" type="text" spellcheck="false"
-               placeholder="D:\...\示例课程2.m4a   或直接拖文件进来">
-        <label for="courseSel">课程</label>
-        <select id="courseSel"></select>
-        <label for="langSel">语言</label>
-        <select id="langSel">
-          <option value="">跟随课程</option>
-          <option value="zh">中文 zh</option>
-          <option value="auto">自动 auto</option>
-          <option value="en">英文 en</option>
-        </select>
-        <label for="courseModel">Whisper 模型</label>
-        <select id="courseModel"><option value="">读取模型中…</option></select>
-        <button class="go" id="startBtn" type="button">开始处理</button>
+    <section class="view" id="view-trash" hidden>
+      <div class="view-head">
+        <h1>课程笔记回收站</h1>
+        <button class="back" type="button" data-go-course>← 返回课程</button>
       </div>
-      <p class="process-note" id="processNote">
-        直接粘贴路径不会复制文件；拖进来则会先存到 <code>.cache/uploads/</code>。
-        处理过程会跑 GPU 转写和一次 API 整理，费用约 ¥0.1。
-      </p>
-      <div class="drop" id="dropZone">把音频文件拖到这里</div>
-      <div class="jobbox" id="jobBox" hidden></div>
+      <p class="view-note">笔记默认保留 30 天，到期自动清理；期间可以恢复，也可以立即永久删除（关联的原音频/转写稿只在安全确认后才删除）。移入回收站只移动 Markdown，原音频和转写稿保留原路径。</p>
+      <div id="trashItems"><span class="loading">正在读取回收站…</span></div>
     </section>
-
-    <nav class="rail" id="rail" aria-label="讲次"></nav>
-
-    <article class="doc" id="doc">
-      <p class="empty">从左边选一门课。</p>
-    </article>
   </main>
 
   <aside class="outline" id="outline" aria-label="本讲大纲"></aside>
@@ -819,9 +930,96 @@ function mdToHtml(src){
 // ---------------------------------------------------------------------------
 // 状态
 // ---------------------------------------------------------------------------
-const state = { courses: [], course: null, note: null, runtime: null };
+const state = { courses: [], course: null, note: null, runtime: null, docKey: null };
 
 const $ = id => document.getElementById(id);
+
+// ---------------------------------------------------------------------------
+// 视图切换（侧栏「工具」入口）
+//   课程视图：右侧有「本讲大纲」；其余为整屏工具视图，隐藏大纲、主区变宽。
+//   深链接：工具视图 `#/process`、`#/standalone`、`#/tasks`、`#/trash`；
+//           课程仍是 `#课程名/文件名`（刷新/前进后退都保持所在视图）。
+// ---------------------------------------------------------------------------
+const TOOL_VIEWS = ['process', 'standalone', 'tasks', 'trash'];
+const VIEW_TITLE = {process: '处理新录音', standalone: '单录音处理',
+                    tasks: '课程任务', trash: '课程笔记回收站'};
+
+function viewFromHash(){
+  const raw = location.hash || '';
+  if(raw.startsWith('#/')){
+    const name = raw.slice(2).split('/')[0];
+    if(TOOL_VIEWS.includes(name)) return name;
+  }
+  return 'course';
+}
+
+function showView(view){
+  if(!TOOL_VIEWS.includes(view)) view = 'course';
+  document.body.dataset.view = view;
+  document.title = view === 'course' ? 'classnote' : VIEW_TITLE[view] + ' · classnote';
+  const courseEl = $('view-course');
+  if(courseEl) courseEl.hidden = (view !== 'course');
+  TOOL_VIEWS.forEach(v => { const el = $('view-' + v); if(el) el.hidden = (v !== view); });
+  document.querySelectorAll('#toolNav button[data-view]').forEach(b => {
+    if(b.dataset.view === view) b.setAttribute('aria-current', 'true');
+    else b.removeAttribute('aria-current');
+  });
+  renderCourses();
+  if(view !== 'course') window.scrollTo({top: 0, behavior: 'instant'});
+  if(view === 'process') fillCourseSelect();
+  else if(view === 'standalone') refreshStandalone();
+  else if(view === 'tasks') refreshCourseJobs();
+  else if(view === 'trash') refreshTrash();
+}
+
+function goView(view){
+  if(view === 'course'){ goCourse(); return; }
+  if(!TOOL_VIEWS.includes(view)) view = 'standalone';
+  const h = '#/' + view;
+  if(location.hash === h) showView(view);
+  else location.hash = h;                  // hashchange → route()
+}
+
+function goCourse(){
+  const c = state.course || (state.courses && state.courses[0]);
+  if(!c){ showView('course'); return; }
+  const h = '#' + encodeURIComponent(c.name)
+    + (state.note && state.course === c ? '/' + encodeURIComponent(state.note.file) : '');
+  if(location.hash === h) showView('course');
+  else location.hash = h;
+}
+
+function parseCourseHash(){
+  return decodeURIComponent(location.hash.replace(/^#/, '')).match(/^([^/]+)(?:\/(.+))?$/);
+}
+
+function route(){
+  const view = viewFromHash();
+  if(view !== 'course'){ showView(view); return; }
+  showView('course');
+  const m = parseCourseHash();
+  if(!m || !state.courses.length) return;
+  const c = state.courses.find(x => x.name === m[1]);
+  if(!c) return;
+  const target = m[2] ? c.notes.find(n => n.file === m[2]) : null;
+  if(state.course && state.course.name === c.name){
+    if(target){
+      if(state.docKey !== c.name + '/' + target.file) selectNote(target);
+    } else if(!state.note || !c.notes.some(n => n.file === state.note.file)){
+      if(c.notes.length) selectNote(c.notes[0]);
+    }
+  } else {
+    state.course = c;
+    $('courseName').textContent = c.name;
+    renderCourses(); renderRail();
+    selectNote(target || c.notes[0]);
+  }
+}
+
+function setToolCount(id, n){
+  const el = $(id);
+  if(el) el.textContent = n ? String(n) : '';
+}
 
 const CN = ['','一','二','三','四','五','六','七','八','九','十',
             '十一','十二','十三','十四','十五','十六','十七','十八','十九','二十'];
@@ -851,12 +1049,14 @@ function auxLabel(note){
 function renderCourses(){
   const ul = $('courses');
   ul.innerHTML = '';
+  // 工具视图里不把任何课程标成"当前"（当前在工具入口上）
+  const inCourse = (document.body.dataset.view || 'course') === 'course';
   state.courses.forEach(c => {
     const li = document.createElement('li');
     const b = document.createElement('button');
     b.type = 'button';
     b.innerHTML = '<span>'+esc(c.name)+'</span><span class="n">'+c.notes.length+'</span>';
-    b.setAttribute('aria-current', String(state.course && state.course.name === c.name));
+    b.setAttribute('aria-current', String(inCourse && state.course && state.course.name === c.name));
     b.addEventListener('click', () => selectCourse(c));
     li.appendChild(b);
     ul.appendChild(li);
@@ -941,7 +1141,8 @@ function renderOutline(){
 }
 
 async function selectCourse(c){
-  state.course = c; state.note = null;
+  state.course = c; state.note = null; state.docKey = null;
+  showView('course');
   $('courseName').textContent = c.name;
   renderCourses(); renderRail();
   $('doc').innerHTML = '<p class="loading">读取中…</p>';
@@ -958,6 +1159,7 @@ function syncHash(){
 
 async function selectNote(n){
   state.note = n;
+  state.docKey = state.course.name + '/' + n.file;
   renderRail();
   syncHash();
   $('doc').innerHTML = '<p class="loading">读取中…</p>';
@@ -1013,16 +1215,28 @@ async function refreshCourses(){
   const d = await r.json();
   state.courses = d.courses || [];
   renderCourses();
-  if(!state.course && state.courses.length) return selectCourse(state.courses[0]);
+  const inCourse = viewFromHash() === 'course';
+  // 工具视图里没有选中课程时：只更新侧栏列表，不要抢着切回课程视图
+  if(!state.course){
+    if(inCourse && state.courses.length) return selectCourse(state.courses[0]);
+    return;
+  }
   // 更新当前课程的笔记列表（可能多了新的一讲）
   const again = state.courses.find(c => c.name === state.course.name);
   if(again){
     const keep = state.note ? state.note.file : null;
     state.course = again;
+    if(!inCourse){
+      // 在工具视图里（回收站恢复/删除、任务完成）：只同步状态；
+      // 回到课程视图时由 route() 按 hash 重新加载正文，避免偷偷改掉视图 hash。
+      state.note = again.notes.find(n => n.file === keep) || null;
+      state.docKey = null;
+      return;
+    }
     renderRail();
     const target = again.notes.find(n => n.file === keep) || again.notes[again.notes.length-1];
     if(target) selectNote(target);
-    else { state.note=null; $('doc').innerHTML='<p class="empty">这门课程目前没有笔记。已删除的笔记可在回收站恢复。</p>'; }
+    else { state.note=null; state.docKey=null; $('doc').innerHTML='<p class="empty">这门课程目前没有笔记。已删除的笔记可在回收站恢复。</p>'; }
   }
 }
 
@@ -1051,6 +1265,7 @@ async function refreshTrash(){
     const r=await fetch('/api/trash'); const d=await r.json();
     if(!r.ok || d.error) throw new Error(d.error||'读取失败');
     const box=$('trashItems'); const items=d.items||[];
+    setToolCount('toolTrashCount', items.length);
     if(!items.length){box.innerHTML='<p class="loading">回收站为空。</p>';return;}
     box.innerHTML=items.map(x=>'<div class="trash-item" data-trash="'+escAttr(x.id)+'"><strong>'+esc(x.filename)+'</strong>　'+esc(x.course)
       +'<small>约 '+x.daysLeft+' 天后清理 · '+(x.linkedFiles||[]).length+' 个已关联源文件</small>'
@@ -1317,6 +1532,7 @@ function pollStandalone(id){
 
 function renderStandalone(jobs){
   const box=$('standaloneTasks');
+  setToolCount('toolStandaloneCount', jobs.length);
   if(!jobs.length){box.innerHTML='<span class="loading">暂无单录音任务</span>';return;}
   box.innerHTML=jobs.map(j=>{
     const pct=j.state==='done'?100:Math.max(3,Math.round(((j.stepIndex||0)+(j.state==='running'?0.5:0))/(j.stepTotal||5)*100));
@@ -1431,6 +1647,7 @@ async function refreshCourseJobs(){
     const d = await r.json();
     if(d.error) throw new Error(d.error);
     const jobs = d.jobs || [];
+    setToolCount('toolTasksCount', jobs.length);
     renderCourseJobs(jobs);
     if(coursePollTimer){ clearTimeout(coursePollTimer); coursePollTimer = null; }
     const active = jobs.some(j => j.state === 'queued' || j.state === 'running');
@@ -1479,14 +1696,12 @@ function wireProcess(){
   $('deleteApiKeyBtn').addEventListener('click', deleteApiKey);
   $('testApiBtn').addEventListener('click', testApiConnection);
   $('standaloneStart').addEventListener('click', startStandalone);
-  const toggle = $('toggleProcess');
-  toggle.addEventListener('click', () => {
-    const box = $('process');
-    box.hidden = !box.hidden;
-    toggle.classList.toggle('open', !box.hidden);
-    toggle.textContent = box.hidden ? '处理新录音' : '收起';
-    if(!box.hidden){ fillCourseSelect(); $('audioPath').focus(); }
+  // 侧栏「工具」入口 → 整屏视图切换（hash 深链接）
+  $('toolNav').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-view]');
+    if(btn) goView(btn.dataset.view);
   });
+  document.querySelectorAll('[data-go-course]').forEach(b => b.addEventListener('click', goCourse));
   $('startBtn').addEventListener('click', startProcess);
   $('newCourseBtn').addEventListener('click', createCourse);
   $('audioPath').addEventListener('keydown', e => {
@@ -1508,8 +1723,9 @@ function wireProcess(){
   });
 }
 
-// 键盘：上下切换讲次
+// 键盘：上下切换讲次（只在课程视图生效；工具视图里左右键不切笔记）
 document.addEventListener('keydown', e => {
+  if((document.body.dataset.view || 'course') !== 'course') return;
   if(!state.course) return;
   if(e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
   const idx = state.course.notes.findIndex(n => state.note && n.file === state.note.file);
@@ -1537,13 +1753,19 @@ document.addEventListener('keydown', e => {
     if(d.error) throw new Error(d.error);
     state.courses = d.courses || [];
     renderCourses();
+    // 工具视图深链接（#/standalone 等）：直接打开该视图，不抢着选课程
+    const initialView = viewFromHash();
+    if(initialView !== 'course'){
+      showView(initialView);
+      return;
+    }
     if(!state.courses.length){
       $('doc').innerHTML = '<p class="empty"><h3>还没有笔记</h3>把课堂录音丢进 inbox/，或者手工跑一次转写，笔记会出现在这里。</p>';
       return;
     }
 
     // 深链接：#课程/文件名 → 直接打开那一讲
-    const m = decodeURIComponent(location.hash.replace(/^#/, '')).match(/^([^/]+)(?:\/(.+))?$/);
+    const m = parseCourseHash();
     if(m){
       const c = state.courses.find(x => x.name === m[1]);
       if(c){
@@ -1560,21 +1782,7 @@ document.addEventListener('keydown', e => {
   }
 })();
 
-window.addEventListener('hashchange', () => {
-  const m = decodeURIComponent(location.hash.replace(/^#/, '')).match(/^([^/]+)(?:\/(.+))?$/);
-  if(!m || !state.courses.length) return;
-  const c = state.courses.find(x => x.name === m[1]);
-  if(!c) return;
-  const target = m[2] ? c.notes.find(n => n.file === m[2]) : null;
-  if(state.course && state.course.name === c.name){
-    if(target) selectNote(target);
-  } else {
-    state.course = c;
-    $('courseName').textContent = c.name;
-    renderCourses(); renderRail();
-    selectNote(target || c.notes[0]);
-  }
-});
+window.addEventListener('hashchange', route);
 </script>
 </body>
 </html>
