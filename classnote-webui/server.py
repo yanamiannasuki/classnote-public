@@ -1365,7 +1365,18 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return self._json(note)
             if path == "/api/jobs":
-                return self._json({"jobs": _jobs().list_jobs(20)})
+                # 模块 6：访问任务列表时也触发过期清理（服务启动时还会清一次）。
+                # 这样即使服务跑了很久，打开页面也能看到过期的记录被清掉。
+                _jobs().cleanup_expired(self.root)
+                kind = (query.get("kind") or [""])[0].strip().lower() or None
+                if kind not in (None, "course", "standalone"):
+                    kind = None
+                try:
+                    limit = int((query.get("limit") or ["20"])[0])
+                except (TypeError, ValueError):
+                    limit = 20
+                limit = max(1, min(limit, 200))
+                return self._json({"jobs": _jobs().list_jobs(limit, kind=kind)})
             if path == "/api/standalone":
                 _jobs().cleanup_expired(self.root)
                 jobs = _jobs().list_jobs(200)
@@ -1627,7 +1638,7 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/jobs/") and path.endswith("/delete"):
                 jid = path[len("/api/jobs/"):-len("/delete")].strip("/")
                 if not _jobs().delete_job(jid):
-                    return self._error("任务正在运行，或不是可删除的独立录音任务", 409)
+                    return self._error("任务正在运行，或不存在；只有已结束的任务可以删除", 409)
                 return self._json({"deleted": True})
 
             return self._error("没有这个地址: %s" % path, 404)

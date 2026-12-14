@@ -264,7 +264,11 @@
   .standalone-form input,.standalone-form select{font:inherit;font-size:13px;padding:7px;border:1px solid var(--rule);background:#fff;}
   .standalone-tasks{display:grid;gap:10px;margin-top:16px;}
   .standalone-task{border-top:1px solid var(--rule-soft);padding-top:10px;font-size:13px;}
+  .standalone-task .bar{height:3px;background:var(--rule);margin:6px 0;overflow:hidden;}
+  .standalone-task .bar i{display:block;height:100%;background:var(--ink);width:0;transition:width .3s ease;}
+  .standalone-task small{display:block;color:var(--ink-3);}
   .task-actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:7px;}
+  .task-actions button:disabled{opacity:.5;cursor:default;text-decoration:none;}
   .task-actions button,.task-actions a{font-size:12px;color:var(--ink-2);text-decoration:underline;text-underline-offset:2px;}
   .task-actions button:hover,.task-actions a:hover{color:var(--ink);}
   .trashbox{border-bottom:1px solid var(--rule);padding:4px 0 14px;margin:0 0 18px;font-size:13px;}
@@ -593,6 +597,12 @@
       <summary>课程笔记回收站（30 天后清理）</summary>
       <div id="trashItems"><span class="loading">正在读取回收站…</span></div>
     </details>
+
+    <section class="standalone" aria-labelledby="courseTasksTitle">
+      <h2 id="courseTasksTitle">课程任务</h2>
+      <p>任务记录保留 30 天，到期自动清理。清理只删任务记录、专属日志和临时工作目录，<strong>不会删除</strong>课程笔记、原音频或转写稿。进度按阶段估算，不是精确百分比。</p>
+      <div class="standalone-tasks" id="courseTasks"><span class="loading">正在读取任务…</span></div>
+    </section>
 
     <section class="process" id="process" hidden>
       <div class="process-row">
@@ -1197,6 +1207,7 @@ function pollJob(id){
       if(['done','failed','cancelled'].indexOf(j.state) >= 0){
         clearInterval(pollTimer); pollTimer = null;
         if(j.state === 'done') await refreshCourses();
+        if(typeof refreshCourseJobs === 'function') refreshCourseJobs();
       }
     }catch(e){
       clearInterval(pollTimer); pollTimer = null;
@@ -1225,6 +1236,7 @@ async function startProcess(){
     const d = await r.json();
     if(d.error) throw new Error(d.error);
     pollJob(d.id);
+    refreshCourseJobs();
   }catch(e){
     $('jobBox').hidden = false;
     $('jobBox').innerHTML = '<p class="err">'+esc(e.message)+'</p>';
@@ -1332,6 +1344,95 @@ async function refreshStandalone(){
   try{const r=await fetch('/api/standalone');const d=await r.json();renderStandalone(d.jobs||[]);}catch(_){$('standaloneTasks').innerHTML='<span class="err">读取独立任务失败</span>';}
 }
 
+// ---------------------------------------------------------------------------
+// 课程任务列表（模块 6）：状态/阶段估算进度/创建与更新时间/剩余天数 + 操作
+// 操作按状态给：取消（排队/运行中）、重试（失败/已中断）、删除（已结束）、
+// 下载/导出（已完成）、查看技术日志。按钮请求期间禁用，避免重复提交。
+// ---------------------------------------------------------------------------
+const COURSE_STATE_TEXT = {queued:'排队中', running:'进行中', done:'完成', failed:'失败',
+                           cancelled:'已取消', interrupted:'已中断'};
+const JOB_OUTPUT_LABELS = {note:'笔记', transcript:'转写稿', srt:'SRT', json:'JSON', summary:'AI 总结'};
+let coursePollTimer = null;
+const pendingJobActions = new Set();
+
+function renderCourseJobs(jobs){
+  const box = $('courseTasks');
+  if(!jobs.length){ box.innerHTML = '<span class="loading">暂无课程任务</span>'; return; }
+  box.innerHTML = jobs.map(j => {
+    const stateText = COURSE_STATE_TEXT[j.state] || j.state;
+    const active = j.state === 'queued' || j.state === 'running';
+    const pct = j.state === 'done' ? 100
+      : Math.max(3, Math.round(((j.stepIndex || 0) + (j.state === 'running' ? 0.5 : 0)) / (j.stepTotal || 5) * 100));
+    const pctNote = active ? '（约 ' + pct + '%，按阶段估算）' : '';
+    const days = j.expiresAt ? Math.max(0, Math.ceil((new Date(j.expiresAt).getTime() - Date.now()) / 86400000)) : null;
+    let downloads = '';
+    Object.keys(j.outputs || {}).forEach(k => {
+      downloads += '<a href="/api/jobs/' + encodeURIComponent(j.id) + '/download?file=' + encodeURIComponent(k)
+        + '">下载' + (JOB_OUTPUT_LABELS[k] || k) + '</a>';
+    });
+    if(j.state === 'done' && Object.keys(j.outputs || {}).length)
+      downloads += '<a href="/api/jobs/' + encodeURIComponent(j.id) + '/export">导出结果包（不含原音频）</a>';
+    let actions = '';
+    if(active){
+      actions += j.cancelRequested
+        ? '<button type="button" disabled>取消中…</button>'
+        : '<button type="button" data-action="cancel">取消</button>';
+    }
+    if(['failed', 'interrupted'].includes(j.state)) actions += '<button type="button" data-action="retry">重试</button>';
+    if(['done', 'failed', 'cancelled', 'interrupted'].includes(j.state)) actions += '<button type="button" data-action="delete">删除</button>';
+    if(j.logFile) actions += '<a target="_blank" rel="noopener" href="/api/jobs/' + encodeURIComponent(j.id) + '/log">查看技术日志</a>';
+    const hint = j.error ? explainTaskError(j.error) : '';
+    const partial = !!j.partial;
+    return '<div class="standalone-task" data-course-job="' + escAttr(j.id) + '"><strong>' + esc(j.audio || '') + '</strong>　'
+      + esc(j.courseName || '') + '　' + esc(stateText) + (partial ? '（部分）' : '')
+      + '<div class="bar"><i style="width:' + pct + '%"></i></div>'
+      + '<small>' + esc(j.message || '') + pctNote
+      + ' · 创建 ' + esc(j.createdAt || '—') + ' · 更新 ' + esc(j.updatedAt || '—')
+      + (days !== null ? ' · 约 ' + days + ' 天后自动清理' : '')
+      + (j.model ? ' · 模型 ' + esc(j.model) : '') + '</small>'
+      + (j.error ? '<p class="err">' + esc(j.error) + '</p>' : '')
+      + (hint ? '<p class="api-setting-note">建议：' + esc(hint) + '</p>' : '')
+      + '<div class="task-actions">' + downloads + actions + '</div></div>';
+  }).join('');
+  box.querySelectorAll('[data-action]').forEach(b => b.addEventListener('click',
+    () => courseJobAction(b.closest('[data-course-job]').dataset.courseJob, b.dataset.action, b)));
+}
+
+async function courseJobAction(id, action, btn){
+  const key = id + ':' + action;
+  if(pendingJobActions.has(key)) return;
+  if(action === 'delete' && !confirm('删除这条课程任务记录？只会删除任务记录、专属日志和临时工作目录；课程笔记、原音频、转写稿都会保留。')) return;
+  if(action === 'cancel' && !confirm('取消这个任务？正在运行的步骤会在下一次检查时停止。')) return;
+  pendingJobActions.add(key);
+  if(btn) btn.disabled = true;
+  try{
+    const r = await fetch('/api/jobs/' + encodeURIComponent(id) + '/' + action,
+      {method:'POST', headers: authHeaders({'Content-Type':'application/json'}), body:'{}'});
+    const d = await r.json();
+    if(!r.ok || d.error) throw new Error(d.error || '操作失败');
+    if(action === 'cancel' && d.cancelled === false) throw new Error('任务已经结束，无法取消');
+  }catch(e){
+    alert('操作失败：' + e.message);
+  }finally{
+    pendingJobActions.delete(key);
+    if(btn) btn.disabled = false;
+    await refreshCourseJobs();
+  }
+}
+
+async function refreshCourseJobs(){
+  try{
+    const r = await fetch('/api/jobs?kind=course&limit=50');
+    const d = await r.json();
+    const jobs = d.jobs || [];
+    renderCourseJobs(jobs);
+    if(coursePollTimer){ clearTimeout(coursePollTimer); coursePollTimer = null; }
+    if(jobs.some(j => j.state === 'queued' || j.state === 'running')){
+      coursePollTimer = setTimeout(refreshCourseJobs, 2000);
+    }
+  }catch(_){ $('courseTasks').innerHTML = '<span class="err">读取课程任务失败</span>'; }
+}
+
 async function createCourse(){
   const id = $('newId').value.trim();
   const name = $('newName').value.trim();
@@ -1410,6 +1511,7 @@ document.addEventListener('keydown', e => {
 (async function boot(){
   wireProcess();
   refreshStandalone();
+  refreshCourseJobs();
   refreshTrash();
   refreshApiSettings();
   refreshRuntime();

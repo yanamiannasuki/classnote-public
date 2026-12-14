@@ -505,7 +505,8 @@ def test_list_jobs_distinguishes_standalone_and_course(jobs_mod, clean,
     assert by_id[standalone_id]["kind"] == "standalone"
     assert by_id[standalone_id]["courseId"] == ""
     assert by_id[standalone_id]["expiresAt"], "独立任务要带保留期"
-    assert by_id[course_id]["expiresAt"] == "", "课程任务没有独立任务保留期"
+    # 模块 6 起：课程任务同样有 30 天保留期（只清记录/专属日志/临时目录，不删正式产物）
+    assert by_id[course_id]["expiresAt"], "课程任务也要带 30 天保留期"
 
 
 def test_api_standalone_lists_only_standalone_jobs(live_jobs, jobs_mod,
@@ -809,16 +810,35 @@ def test_delete_running_standalone_rejected(jobs_mod, clean, stub_run,
     assert jobs_mod.delete_job(job_id) is True
 
 
-def test_delete_course_job_rejected(jobs_mod, clean, stub_run, project):
-    """删除接口只对独立录音任务开放：课程任务记录不能被删。"""
+def test_delete_course_job_allowed_and_keeps_course_files(jobs_mod, clean,
+                                                          stub_run, project):
+    """模块 6：课程任务可删除 —— 但只删记录、专属日志、临时工作目录。
+
+    课程笔记、原音频、转写稿是正式产物，可能被手工编辑或被别的任务共享，
+    删除任务记录时一律保留。
+    """
     course_audio = project / "audio" / "演示课" / "第一讲.m4a"
     course_id = jobs_mod.submit(str(project), str(course_audio), "demo")
     assert _wait_terminal(jobs_mod, course_id)["state"] == "done"
 
-    assert jobs_mod.delete_job(course_id) is False
-    assert jobs_mod.status(course_id)["state"] == "done"
-    assert course_audio.is_file()
-    assert (project / "data" / "演示课" / "notes" / "第一讲_笔记.md").is_file()
+    log_path = project / "logs" / ("webui-%s.log" % course_id)
+    work_dir = project / ".cache" / "audio" / "webui" / course_id
+    assert log_path.is_file(), "提交时应已创建专属日志"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / "normalized.m4a").write_bytes(b"derived")
+
+    assert jobs_mod.delete_job(course_id) is True
+    assert not log_path.exists(), "专属日志应随任务记录删除"
+    assert not work_dir.exists(), "临时工作目录应随任务记录删除"
+
+    # 正式产物一律保留
+    assert course_audio.is_file(), "原音频不能删"
+    assert (project / "data" / "演示课" / "notes" / "第一讲_笔记.md").is_file(), "课程笔记不能删"
+    assert (project / "transcripts" / "演示课" / "第一讲.txt").is_file(), "转写稿不能删"
+
+    # 记录本身确实删掉了
+    with pytest.raises(KeyError):
+        jobs_mod.status(course_id)
 
 
 def test_api_delete_standalone_and_keeps_course_files(live_jobs, jobs_mod,

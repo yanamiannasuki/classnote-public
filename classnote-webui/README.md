@@ -108,6 +108,23 @@ probe → prepare → transcribe → clean → summarize
 
 AI 总结默认关闭。启用后会将转写文本发送到 DeepSeek，可能产生 API 费用；不开启时仍会生成 TXT、SRT、JSON 转写稿。单录音任务支持查看进度、下载产物、取消、失败后重试和删除。
 
+### 课程任务管理
+
+页面上的「课程任务」列表展示最近 50 条课程任务：状态、当前阶段、按阶段估算的近似进度、创建时间、最近更新时间、剩余保留天数，以及按状态可用的操作。
+
+| 状态 | 可用操作 |
+|---|---|
+| 排队中 / 进行中 | 取消（已请求取消时显示「取消中…」并禁用） |
+| 完成 | 下载产物 / 导出结果包 / 查看技术日志 / 删除 |
+| 失败 / 已中断 | 重试 / 查看技术日志 / 删除 |
+| 已取消 | 查看技术日志 / 删除 |
+
+- **30 天保留期**：任务记录从创建起保留 30 天；服务启动时和访问任务列表（`GET /api/jobs`）时都会触发到期清理，页面显示剩余天数。
+- **删除 / 到期清理的边界**：只会删除任务记录、该任务的专属日志 `logs/webui-<id>.log` 和临时工作目录 `.cache/audio/webui/<id>/`。**不会删除** `data/` 下的课程笔记、`transcripts/` 下的转写稿、`audio/` 下的原音频 —— 这些是正式产物，可能被手工编辑或被其它任务/笔记共享。
+- **失败重试**：失败或重启后标为「已中断」的任务可重试；重试按原参数创建新任务，不会自动重跑。重启恢复不会把历史任务重新入队。
+- **文件被占用**：删日志/临时目录遇到 Windows 文件锁时，记录会保留到下一轮清理再试，不会出现「卡片消失但文件还在」或误删。
+- 进度是**阶段估算**（按 5 步流水线的位置粗算），不是精确百分比。
+
 ### 课程笔记回收站
 
 笔记正文上方的「移入回收站」只移动 Markdown 文件。原音频和转写稿保留原路径，回收站默认保留 30 天；期间可以恢复笔记，恢复后不会再按原期限清理。用户选择立即永久删除或到期后，程序才会尝试一并删除精确关联的音频与转写文件。只按 Markdown frontmatter 的「来源」和对应课程目录关联；来源不明确、文件在回收站期间发生变化，或仍被其它笔记/回收站项目引用时，程序会保留该源文件。
@@ -144,8 +161,8 @@ id 规则：小写字母开头，只用小写字母、数字、连字符，2–3
 | GET | `/favicon.ico` | 图标（`icon.ico`） |
 | GET | `/api/courses` | 课程 + 笔记清单（含 id、讲次号、音频时长、转写耗时） |
 | GET | `/api/note?course=&file=` | 单篇笔记（YAML 头 + 正文） |
-| GET | `/api/jobs` | 最近任务 |
-| GET | `/api/jobs/<id>` | 单任务状态（17 个字段，含 `language` / `audioInfo`） |
+| GET | `/api/jobs` | 最近任务；可加 `?kind=course\|standalone&limit=N`；访问时触发到期清理 |
+| GET | `/api/jobs/<id>` | 单任务状态（含 `createdAt` / `updatedAt` / `expiresAt` / `language` / `audioInfo` 等） |
 | POST | `/api/process` | 提交处理 `{path, courseId, language?}` |
 | POST | `/api/courses` | 新建课程 `{id, name, dataDir, language, category}` |
 | POST | `/api/upload` | 上传音频（body 是字节，文件名放 `X-Filename` 头） |
@@ -154,7 +171,7 @@ id 规则：小写字母开头，只用小写字母、数字、连字符，2–3
 | POST | `/api/standalone` | 提交独立录音 `{path, language, aiSummary}` |
 | GET | `/api/jobs/<id>/download?file=transcript` | 下载任务产物（仅允许任务登记的文件类型） |
 | POST | `/api/jobs/<id>/retry` | 重试失败/中断任务 |
-| POST | `/api/jobs/<id>/delete` | 删除已结束的独立任务及归档 |
+| POST | `/api/jobs/<id>/delete` | 删除已结束的任务记录及**专属**产物（单录音：任务目录；课程任务：日志+临时目录；绝不删笔记/原音频/转写稿） |
 | GET | `/api/trash` | 课程笔记回收站清单（访问时清理到期项目） |
 | POST | `/api/notes/trash` | 移入课程笔记 `{course, file}`，只移动 Markdown |
 | POST | `/api/trash/<id>/restore` | 恢复 Markdown 并取消到期删除 |

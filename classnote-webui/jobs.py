@@ -227,6 +227,49 @@ def _now_str():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _expiry_iso(days=None):
+    """30 天保留期到期的本地时间（ISO 格式），与 split 出来的 expiresAt 一致。"""
+    days = RETENTION_DAYS if days is None else days
+    return (datetime.datetime.now()
+            + datetime.timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def _fmt_ts(epoch):
+    """epoch 秒 → 本地时间字符串（与 startedAt/endedAt 同格式）；无效值返回空串。"""
+    try:
+        return datetime.datetime.fromtimestamp(float(epoch)).strftime(
+            "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+
+
+def _course_log_path(root, job_id):
+    """课程任务专属日志的规范路径：<root>/logs/webui-<id>.log。"""
+    return os.path.join(root, "logs", "webui-%s.log" % str(job_id))
+
+
+def _course_work_dir(root, job_id):
+    """课程任务专属临时工作目录：<root>/.cache/audio/webui/<id>。"""
+    return os.path.join(root, ".cache", "audio", "webui", str(job_id))
+
+
+def _safe_job_id(job_id):
+    """任务 id 能否安全拼进路径（不能有分隔符、不能是 . / ..）。
+
+    ★ job_id 来自状态文件（jobs-state.json）。状态文件被改坏/篡改时，
+      像 `../../evil` 这样的 id 会让 `join(root, ..., id)` 逃出项目目录 ——
+      所有"按 id 拼规范路径再删"的地方都必须先过这一关。
+    """
+    value = str(job_id or "")
+    if not value or value in (".", ".."):
+        return False
+    if any(ch in value for ch in "/\\:\x00"):
+        return False
+    if ".." in value:
+        return False
+    return True
+
+
 def _rel_path(root, abs_path):
     """绝对路径 → 相对项目根的路径，并统一用正斜杠（便于前端/日志展示）。"""
     return os.path.relpath(abs_path, root).replace(os.sep, "/")
@@ -1070,6 +1113,10 @@ def _snapshot(record):
             "sampleRate": record.get("_sampleRate") or "",
             "normalized": bool(record.get("_normalized")),
         },
+        # 模块 6：任务列表要显示创建时间与最近更新时间（本地时间字符串）
+        "createdAt": _fmt_ts(record.get("_created")),
+        "updatedAt": _fmt_ts(record.get("_updated") or record.get("_ended")
+                             or record.get("_started") or record.get("_created")),
         "kind": record.get("_kind", "course"),
         "aiSummary": bool(record.get("_aiSummary")),
         "expiresAt": record.get("_expiresAt") or "",
@@ -1093,6 +1140,7 @@ def _set_step(record, step, step_index, message):
         current["step"] = step
         current["stepIndex"] = step_index
         current["message"] = message
+        current["_updated"] = time.time()
     _append_log(record["_logAbs"],
                 "---- 第 %d/%d 步：%s ----"
                 % (step_index + 1, STEP_TOTAL, message))
@@ -1125,6 +1173,7 @@ def _finish(job_id, state, message, error=""):
         record["error"] = error
         record["endedAt"] = _now_str()
         record["_ended"] = time.time()
+        record["_updated"] = time.time()
         record["_proc"] = None
         if state == STATE_DONE:
             record["stepIndex"] = STEP_TOTAL     # 五步都完成了
@@ -1157,7 +1206,7 @@ _PERSIST_FIELDS = (
     "_language", "_volumeDb", "_duration", "_sampleRate", "_normalized",
     "_partial", "_created", "_started", "_ended",
     "_kind", "_aiSummary", "_expiresAt", "_taskDir", "_audioRel",
-    "_model",
+    "_model", "_updated", "_audioPath",
 )
 
 
@@ -1284,6 +1333,7 @@ def _restore_locked():
         record["_created"] = record.get("_created") or time.time()
         record["_started"] = record.get("_started")
         record["_ended"] = record.get("_ended")
+        record["_updated"] = record.get("_updated") or record.get("_ended") or record.get("_started") or record.get("_created")
         record["_partial"] = bool(record.get("_partial"))
         record["_kind"] = record.get("_kind") or "course"
         record["_aiSummary"] = bool(record.get("_aiSummary"))
@@ -1542,6 +1592,7 @@ def _worker(job_id):
             record["state"] = STATE_RUNNING
             record["startedAt"] = _now_str()
             record["_started"] = time.time()
+            record["_updated"] = time.time()
             record["step"] = STEP_PROBE
             record["stepIndex"] = 0
             record["message"] = "正在体检音频…"
@@ -1698,6 +1749,9 @@ def submit(root, audio_path, course_id, language=None, model=None):
             # ---- 以下下划线开头的是内部字段，不进 status() ----
             "_root": root,
             "_audioPath": audio_path,
+            # ★ 必须持久化音频位置，否则重启后 retry_job 拼不出音频路径
+            #   （恢复出来的记录没有 _audioPath，只能靠 _audioRel 还原）。
+            "_audioRel": _rel_path(root, audio_path),
             # 本次实际使用的语言（网页覆盖 > 课程配置）；status() 里公开为 language
             "_language": actual_language,
             "_model": actual_model,
@@ -1724,6 +1778,11 @@ def submit(root, audio_path, course_id, language=None, model=None):
             "_ended": None,
             "_cancel": threading.Event(),
             "_proc": None,
+            # 模块 6：课程任务也有 30 天保留期（只针对**记录 / 专属日志 / 临时工作目录**；
+            # 正式笔记、原音频、转写稿永远不随任务删除 —— 见 delete_job / cleanup_expired）
+            "_kind": "course",
+            "_expiresAt": _expiry_iso(),
+            "_updated": time.time(),
         }
         _JOBS[job_id] = record
         _prune_locked()
@@ -1891,6 +1950,10 @@ def _task_dir_owned(root, job_id, task_dir):
     """
     if not root or not task_dir or not job_id:
         return False
+    # ★ job_id 本身先过安全校验：`../../evil` 会让下面的 join 直接逃出项目目录，
+    #   那样 expected 和 actual 都会指向项目外，比较反而"相等"。
+    if not _safe_job_id(job_id):
+        return False
     expected = os.path.realpath(
         os.path.join(root, ".cache", "standalone", str(job_id)))
     raw = os.path.abspath(str(task_dir))
@@ -1899,15 +1962,54 @@ def _task_dir_owned(root, job_id, task_dir):
     return os.path.realpath(raw) == expected
 
 
+def _remove_course_task_artifacts(root, job_id):
+    """删掉课程任务的**专属**临时产物：专属日志 + 归一化工作目录。
+
+    ★ 绝不碰正式产物：`data/<课>/notes/*.md`（笔记）、`transcripts/<课>/`
+      （转写稿）、`audio/<课>/`（原音频）都是用户资产 —— 可能被手工编辑、
+      可能被别的任务/笔记共享，绝不能因为"删任务记录"就删掉。
+
+    只删两样按 job_id 命名、只属于这个任务的东西：
+        <root>/logs/webui-<id>.log
+        <root>/.cache/audio/webui/<id>/
+    路径**从 root + job_id 重新算**，不信任状态文件里存的路径
+    （状态文件被改坏时，存的值可能指向 data/ 或项目外）。
+    目录/日志不存在视作已清理；被 Windows 占用时抛 OSError 交给调用方。
+    返回 False 表示 job_id 不安全（什么都没删）。
+    """
+    if not _safe_job_id(job_id):
+        return False
+    log_path = _course_log_path(root, job_id)
+    work_dir = _course_work_dir(root, job_id)
+    try:
+        if os.path.isfile(log_path) and not os.path.islink(log_path):
+            os.unlink(log_path)
+    except FileNotFoundError:
+        pass
+    try:
+        if os.path.isdir(work_dir) and not os.path.islink(work_dir):
+            shutil.rmtree(work_dir)
+    except FileNotFoundError:
+        pass
+    return True
+
+
 def cleanup_expired(root):
-    """清理超过 30 天的独立任务与未认领上传缓存。"""
+    """清理超过 30 天的任务记录（课程 + 单录音）与未认领的临时缓存。
+
+    删除范围（模块 6）：
+      · 单录音任务：整个 `.cache/standalone/<id>/` + 记录；
+      · 课程任务：记录 + 专属日志 + 临时工作目录；**不删**笔记/转写稿/原音频。
+    没有 `_expiresAt` 的旧记录按 `_created` 兜底（等价于创建后 30 天到期）。
+    """
     root = os.path.abspath(str(root))
     cutoff = time.time() - RETENTION_DAYS * 86400
     changed = False
     expired_records = []
     with _LOCK:
         for job_id, record in list(_JOBS.items()):
-            if record.get("_kind") != "standalone" or record["state"] not in TERMINAL_STATES + (STATE_INTERRUPTED,):
+            # 只有终态（含重启后的 interrupted）才会过期；排队/运行中的不碰
+            if record["state"] not in TERMINAL_STATES + (STATE_INTERRUPTED,):
                 continue
             try:
                 expired = datetime.datetime.fromisoformat(record.get("_expiresAt") or "") <= datetime.datetime.now()
@@ -1916,44 +2018,62 @@ def cleanup_expired(root):
             if expired:
                 expired_records.append((job_id, record))
     for job_id, record in expired_records:
-        task_dir = record.get("_taskDir")
         root_rec = record.get("_root") or root
-        # ★ 只删「本任务自己的目录」。见 _task_dir_owned 的注释：
-        #   状态文件陈旧/损坏时，未校验的 rmtree 会删到项目外或 data/。
-        if task_dir and _task_dir_owned(root_rec, job_id, task_dir):
+        kind = record.get("_kind", "course")
+        if kind == "standalone":
+            task_dir = record.get("_taskDir")
+            # ★ 只删「本任务自己的目录」。见 _task_dir_owned 的注释：
+            #   状态文件陈旧/损坏时，未校验的 rmtree 会删到项目外或 data/。
+            if task_dir and _task_dir_owned(root_rec, job_id, task_dir):
+                try:
+                    shutil.rmtree(task_dir)
+                except FileNotFoundError:
+                    # 目录本来就不在了（用户手工清过缓存 / 项目搬迁）——
+                    # 这视作"已清理"，不能把记录永远留在列表里。
+                    pass
+                except OSError:
+                    # 真被占用（Windows 上常见）：保留记录，下轮再试
+                    continue
+            elif task_dir:
+                _audit_log(root_rec,
+                           "拒绝清理不属于任务 %s 的目录：%s" % (job_id, task_dir))
+        else:
+            # 课程任务：只清记录 + 专属日志 + 临时工作目录；正式产物一律保留
             try:
-                shutil.rmtree(task_dir)
-            except FileNotFoundError:
-                # 目录本来就不在了（用户手工清过缓存 / 项目搬迁）——
-                # 这视作"已清理"，不能把记录永远留在列表里。
-                pass
+                if not _remove_course_task_artifacts(root_rec, job_id):
+                    _audit_log(root_rec,
+                               "清理任务 %s 时发现不安全的 job id，未删除任何文件" % job_id)
             except OSError:
-                # 真被占用（Windows 上常见）：保留记录，下轮再试
-                continue
-        elif task_dir:
-            _audit_log(root_rec,
-                       "拒绝清理不属于任务 %s 的目录：%s" % (job_id, task_dir))
+                continue                      # 日志/目录被占用：保留记录，下轮再试
         with _LOCK:
             if _JOBS.get(job_id) is record:
                 del _JOBS[job_id]
                 changed = True
-    standalone = os.path.join(root, ".cache", "standalone")
-    if os.path.isdir(standalone):
-        # ★ 正在跑的任务目录不参与"孤儿扫描"：
-        #   扫描只按目录 mtime 判断，而运行中的任务目录 mtime 也可能很旧
-        #   （长时间转写不写文件），不能因为"看着旧"就把人家的活儿删了。
-        with _LOCK:
-            active_ids = {jid for jid, rec in _JOBS.items()
-                          if rec.get("state") in (STATE_QUEUED, STATE_RUNNING)}
-        for name in os.listdir(standalone):
+    # ★ 正在跑的任务目录不参与"孤儿扫描"：
+    #   扫描只按目录 mtime 判断，而运行中的任务目录 mtime 也可能很旧
+    #   （长时间转写不写文件），不能因为"看着旧"就把人家的活儿删了。
+    with _LOCK:
+        active_ids = {jid for jid, rec in _JOBS.items()
+                      if rec.get("state") in (STATE_QUEUED, STATE_RUNNING)}
+
+    def _sweep_orphan_dirs(parent):
+        if not os.path.isdir(parent):
+            return
+        for name in os.listdir(parent):
             if name in active_ids:
                 continue
-            path = os.path.join(standalone, name)
+            path = os.path.join(parent, name)
             try:
-                if os.path.isdir(path) and os.path.getmtime(path) <= cutoff:
+                if (os.path.isdir(path) and not os.path.islink(path)
+                        and os.path.getmtime(path) <= cutoff):
                     shutil.rmtree(path)
             except OSError:
                 continue
+
+    # 单录音任务目录 + 课程任务的归一化工作目录（都属于可再生的临时产物）
+    _sweep_orphan_dirs(os.path.join(root, ".cache", "standalone"))
+    _sweep_orphan_dirs(os.path.join(root, ".cache", "audio", "webui"))
+
     uploads = os.path.join(root, ".cache", "uploads")
     if os.path.isdir(uploads):
         for name in os.listdir(uploads):
@@ -1968,27 +2088,47 @@ def cleanup_expired(root):
 
 
 def delete_job(job_id):
-    """删除已完成/失败/取消的独立录音任务及其全部文件。"""
+    """删除一个已结束的任务记录及其**专属**产物（课程任务 + 单录音任务）。
+
+    规则（模块 6）：
+      · 只有终态（done / failed / cancelled / interrupted）可删；
+        queued / running 返回 False（调用方映射 409）。
+      · 单录音任务：删记录 + `.cache/standalone/<id>/`（归档音频/转写/总结/日志）。
+      · 课程任务：删记录 + 专属日志 `logs/webui-<id>.log` + 临时工作目录
+        `.cache/audio/webui/<id>/`；**不删** `data/` 下的笔记、`transcripts/` 下
+        的转写稿、`audio/` 下的原音频 —— 它们是正式产物，可能被手工编辑或
+        被别的任务/笔记共享，归属无法证明时一律保留。
+      · 路径从 root + job_id 重算，不信任状态文件里存的绝对路径。
+    """
     with _LOCK:
         record = _JOBS.get(job_id)
-        if not record or record.get("_kind") != "standalone":
+        if not record:
             return False
         if record["state"] not in TERMINAL_STATES + (STATE_INTERRUPTED,):
             return False
-        task_dir = record.get("_taskDir")
-        if not task_dir:
-            return False
+        kind = record.get("_kind", "course")
         root = record["_root"]
-        # ★ 只允许删「这个任务自己的 .cache/standalone/<id>」。
-        #   原来只校验"在项目根内"，于是状态文件被改成 <root>/data 时
-        #   会递归删掉课程笔记、原音频和转写稿。
-        if not _task_dir_owned(root, job_id, task_dir):
+        if kind == "standalone":
+            task_dir = record.get("_taskDir")
+            if not task_dir:
+                return False
+            # ★ 只允许删「这个任务自己的 .cache/standalone/<id>」。
+            #   原来只校验"在项目根内"，于是状态文件被改成 <root>/data 时
+            #   会递归删掉课程笔记、原音频和转写稿。
+            if not _task_dir_owned(root, job_id, task_dir):
+                return False
+        elif not _safe_job_id(job_id):
+            # 路径拼不安全的 id：拒绝删除（连接收的元数据都不动）
             return False
         del _JOBS[job_id]
     try:
-        shutil.rmtree(task_dir)
-    except FileNotFoundError:
-        pass                                   # 目录已不在 → 删除成功
+        if kind == "standalone":
+            try:
+                shutil.rmtree(task_dir)
+            except FileNotFoundError:
+                pass                           # 目录已不在 → 删除成功
+        else:
+            _remove_course_task_artifacts(root, job_id)
     except OSError:
         with _LOCK:
             _JOBS[job_id] = record
@@ -2031,8 +2171,11 @@ def status(job_id):
         return _snapshot(record)
 
 
-def list_jobs(limit=20):
-    """返回最近的任务状态列表，最新的在前。limit 为最多返回条数。"""
+def list_jobs(limit=20, kind=None):
+    """返回最近的任务状态列表，最新的在前。limit 为最多返回条数。
+
+    kind="course" / "standalone" 时只返回对应类型的任务（模块 6 的课程任务列表用）。
+    """
     try:
         count = int(limit)
     except (TypeError, ValueError):
@@ -2041,6 +2184,9 @@ def list_jobs(limit=20):
         return []
     with _LOCK:
         records = sorted(_JOBS.values(), key=lambda r: r["_created"], reverse=True)
+        if kind:
+            records = [r for r in records
+                       if r.get("_kind", "course") == kind]
         return [_snapshot(record) for record in records[:count]]
 
 
@@ -2067,6 +2213,7 @@ def cancel(job_id):
             return True                          # 已经请求过，重复调用无害
         record["_cancel"].set()
         record["message"] = "正在取消…"
+        record["_updated"] = time.time()
         log_abs = record["_logAbs"]
 
     _append_log(log_abs, "收到取消请求，等当前步骤退出后终止")
