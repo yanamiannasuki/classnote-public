@@ -1210,7 +1210,7 @@ function fillCourseSelect(){
   }
 }
 
-async function refreshCourses(){
+async function refreshCourses(preferredFile){
   const r = await fetch('/api/courses');
   const d = await r.json();
   state.courses = d.courses || [];
@@ -1225,18 +1225,29 @@ async function refreshCourses(){
   const again = state.courses.find(c => c.name === state.course.name);
   if(again){
     const keep = state.note ? state.note.file : null;
+    // 刚结束的任务产出了新笔记：优先打开它（否则保持当前这一篇）
+    const want = preferredFile && again.notes.some(n => n.file === preferredFile)
+      ? preferredFile : null;
     state.course = again;
     if(!inCourse){
       // 在工具视图里（回收站恢复/删除、任务完成）：只同步状态；
       // 回到课程视图时由 route() 按 hash 重新加载正文，避免偷偷改掉视图 hash。
-      state.note = again.notes.find(n => n.file === keep) || null;
+      state.note = again.notes.find(n => n.file === (want || keep)) || null;
       state.docKey = null;
       return;
     }
     renderRail();
-    const target = again.notes.find(n => n.file === keep) || again.notes[again.notes.length-1];
-    if(target) selectNote(target);
-    else { state.note=null; state.docKey=null; $('doc').innerHTML='<p class="empty">这门课程目前没有笔记。已删除的笔记可在回收站恢复。</p>'; }
+    const target = want ? again.notes.find(n => n.file === want)
+      : (again.notes.find(n => n.file === keep) || again.notes[again.notes.length-1]);
+    if(!target){
+      state.note=null; state.docKey=null;
+      $('doc').innerHTML='<p class="empty">这门课程目前没有笔记。已删除的笔记可在回收站恢复。</p>';
+      return;
+    }
+    // 已经在看这一篇且已加载：不重复拉取（连续两次刷新不会闪烁）
+    if(state.note && state.note.file === target.file
+       && state.docKey === again.name + '/' + target.file) return;
+    selectNote(target);
   }
 }
 
@@ -1421,7 +1432,10 @@ function pollJob(id){
       renderJob(j);
       if(['done','failed','cancelled'].indexOf(j.state) >= 0){
         clearInterval(pollTimer); pollTimer = null;
-        if(j.state === 'done') await refreshCourses();
+        if(j.state === 'done'){
+          const rel = (j.outputs || {}).note;
+          await refreshCourses(rel ? rel.split('/').pop() : null);
+        }
         if(typeof refreshCourseJobs === 'function') refreshCourseJobs();
       }
     }catch(e){
@@ -1571,7 +1585,9 @@ const COURSE_STATE_TEXT = {queued:'排队中', running:'进行中', done:'完成
                            cancelled:'已取消', interrupted:'已中断'};
 const JOB_OUTPUT_LABELS = {note:'笔记', transcript:'转写稿', srt:'SRT', json:'JSON', summary:'AI 总结'};
 let coursePollTimer = null;
-let courseWasActive = false;
+// 上一轮仍在排队/运行的课程任务 id（null = 尚未加载过）。
+// ★ 用来判断"任何一个任务结束"：连续提交多个任务时，第一个完成也要刷新课程列表。
+let courseActiveIds = null;
 const pendingJobActions = new Set();
 
 function renderCourseJobs(jobs){
@@ -1650,11 +1666,25 @@ async function refreshCourseJobs(){
     setToolCount('toolTasksCount', jobs.length);
     renderCourseJobs(jobs);
     if(coursePollTimer){ clearTimeout(coursePollTimer); coursePollTimer = null; }
-    const active = jobs.some(j => j.state === 'queued' || j.state === 'running');
-    // 有活动任务刚结束：左侧课程/笔记列表可能多了新笔记，顺手刷新
-    if(courseWasActive && !active && typeof refreshCourses === 'function') refreshCourses();
-    courseWasActive = active;
-    if(active) coursePollTimer = setTimeout(refreshCourseJobs, 2000);
+    const activeIds = new Set(jobs.filter(j => j.state === 'queued' || j.state === 'running')
+                                  .map(j => j.id));
+    // ★ 任何一个活动任务结束（哪怕还有别的任务在跑）都要刷新左侧课程/笔记：
+    //   旧逻辑只在"活动 → 全部空闲"时刷新 —— 连续提交两个任务时，第一个完成
+    //   不会出现在课程界面里（要等其他任务也跑完 / 手动刷新）。
+    const finished = [];
+    if(courseActiveIds){
+      jobs.forEach(j => { if(courseActiveIds.has(j.id) && !activeIds.has(j.id)) finished.push(j); });
+    }
+    courseActiveIds = activeIds;
+    let noteFile = null;
+    if(finished.length){
+      finished.forEach(j => {
+        const rel = j.state === 'done' && j.outputs ? j.outputs.note : null;
+        if(rel && state.course && j.courseName === state.course.name) noteFile = rel.split('/').pop();
+      });
+      if(typeof refreshCourses === 'function') await refreshCourses(noteFile);
+    }
+    if(activeIds.size) coursePollTimer = setTimeout(refreshCourseJobs, 2000);
   }catch(_){
     // 瞬时失败不能永久停轮询：显示提示并在 5 秒后重试
     $('courseTasks').innerHTML = '<span class="err">读取课程任务失败，稍后重试…</span>';

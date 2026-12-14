@@ -596,7 +596,8 @@ def test_frontend_course_jobs_robustness_markers():
     html = (WEBUI / "index.html").read_text(encoding="utf-8")
     assert "if(!r.ok) throw new Error('HTTP ' + r.status);" in html, \
         "refreshCourseJobs 未检查 r.ok"
-    assert "if(courseWasActive && !active" in html and "refreshCourses()" in html, \
+    assert "courseActiveIds" in html and "finished.push(j)" in html \
+        and "await refreshCourses(noteFile)" in html, \
         "课程任务结束后没有刷新左侧课程列表"
     assert "coursePollTimer = setTimeout(refreshCourseJobs, 5000);" in html, \
         "轮询出错后没有续约"

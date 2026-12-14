@@ -156,3 +156,32 @@ def test_standalone_go_button_has_primary_style():
     css = HTML
     assert ".standalone-form .go{" in css
     assert ".standalone-form .go:disabled{opacity:.4;cursor:default;}" in css
+
+
+def test_any_finished_job_refreshes_course_list_and_opens_new_note():
+    """连续提交多个任务时，任意一个结束都要刷新课程列表；当前课程的新笔记自动打开。
+
+    回归（2026-12-15 实测）：安全教育2-1 完成时安全教育3 还在跑，
+    旧逻辑只在「活动 → 全部空闲」时 refreshCourses，导致新笔记不出现在课程界面。
+    """
+    js = HTML
+    # 记录上一轮活动任务 id，逐个比较
+    assert "let courseActiveIds = null;" in js
+    assert "const activeIds = new Set(jobs.filter(j => j.state === 'queued' || j.state === 'running')" in js
+    assert "if(courseActiveIds.has(j.id) && !activeIds.has(j.id)) finished.push(j);" in js
+    assert "courseActiveIds = activeIds;" in js
+    assert "if(finished.length){" in js
+    assert "await refreshCourses(noteFile);" in js
+    # 完成的任务：只对当前课程、state=done 且有 outputs.note 的才传文件名
+    assert "j.state === 'done' && j.outputs ? j.outputs.note : null" in js
+    assert "j.courseName === state.course.name" in js
+    assert "rel.split('/').pop()" in js
+    # 旧的全空闲判断已移除
+    assert "courseWasActive" not in js
+    # refreshCourses 支持「优先打开某篇笔记」，且同篇已加载时不重复拉取
+    assert "async function refreshCourses(preferredFile){" in js
+    assert "const want = preferredFile && again.notes.some(n => n.file === preferredFile)" in js
+    assert "const target = want ? again.notes.find(n => n.file === want)" in js
+    assert "&& state.docKey === again.name + '/' + target.file) return;" in js
+    # pollJob 终态也带新笔记文件名
+    assert "await refreshCourses(rel ? rel.split('/').pop() : null);" in js

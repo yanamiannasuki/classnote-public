@@ -1375,7 +1375,33 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("  %s\n" % (fmt % args))
 
+    def _drain_pending_body(self, limit=64 * 1024):
+        """丢弃尚未读取的请求体（只在"还没读 body 就要回错误"时用）。
+
+        ★ 为什么需要：服务端在读完请求体之前就回 4xx 并关闭连接时，Windows 上
+          客户端可能仍在内核缓冲区里留着未读数据 —— 关闭连接会触发 RST，客户端
+          拿到的是 `ConnectionAbortedError / WinError 10053` 而不是 400/403 的 JSON。
+          本地测试（`test_upload` 的坏扩展名、`test_security` 的跨站 Origin）在
+          CPU 被转写任务占满时就会偶发这种失败。
+          在早拒响应前把未读的少量 body 读掉再回响应，客户端就能正常读到错误。
+          上限 64 KiB：只覆盖正常的 JSON / 小请求；超大上传被拒时不陪它读完。
+        """
+        pending = getattr(self, "_body_pending", None)
+        self._body_pending = None
+        if not pending:
+            return
+        remaining = min(int(pending), limit)
+        try:
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 8192))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (OSError, ValueError):
+            pass
+
     def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        self._drain_pending_body()
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.send_response(code)
@@ -1397,6 +1423,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---- 路由 ----
 
     def do_GET(self):
+        self._body_pending = None
         if not self._guard_host():
             return
         if not self._guard_origin():
@@ -1589,6 +1616,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._error("服务器内部错误: %s" % exc, 500)
 
     def do_POST(self):
+        # 记录未读请求体长度：早拒（Host/Origin/token/Content-Type/长度/扩展名…）时
+        # 由 _send → _drain_pending_body 先丢弃少量未读 body 再回错误。
+        try:
+            pending = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            pending = 0
+        self._body_pending = pending if pending > 0 else None
         if not self._guard_host():
             return
         if not self._guard_origin():
@@ -1611,6 +1645,7 @@ class Handler(BaseHTTPRequestHandler):
             if length is None:
                 return
             raw = self.rfile.read(length) if length else b""
+            self._body_pending = None          # 请求体已读完，之后回错不需要再丢弃
             payload = json.loads(raw.decode("utf-8")) if raw else {}
 
             if path == "/api/process":
@@ -1776,6 +1811,7 @@ class Handler(BaseHTTPRequestHandler):
         written = 0
         try:
             dest, fh = create_unique_file(updir, name)
+            self._body_pending = None      # 马上开始读 body；之后回错不再尝试丢弃
             remaining = length
             while remaining > 0:
                 chunk = self.rfile.read(min(UPLOAD_CHUNK, remaining))
