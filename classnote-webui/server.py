@@ -165,9 +165,16 @@ LOOPBACK_ONLY_HOSTS = ("127.0.0.1", "localhost")
 
 _JOBS_MOD = None
 _TRASH_LOCK = threading.RLock()
+# 串行化笔记文件/顺序文件的写入（ThreadingHTTPServer 多线程；避免并发改乱）
+_NOTES_WRITE_LOCK = threading.Lock()
 TRASH_RETENTION_DAYS = 30
 TRASH_SOURCE_EXTS = (".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg",
                      ".opus", ".amr", ".mp4")
+
+# 课程笔记的手动显示顺序（覆盖默认的「讲次 → 类型 → 文件名」排序）。
+# 放在 data/<课程>/.note-order.json：隐藏文件（Obsidian 会忽略），随 data 一起备份。
+NOTE_ORDER_FILE = ".note-order.json"
+NOTE_TITLE_MAX = 200
 
 
 def _jobs():
@@ -324,6 +331,115 @@ def sort_key(note):
     return (0 if n else 1, n or 0, kind, note["file"])
 
 
+# ---------------------------------------------------------------------------
+# 笔记的手动显示顺序（data/<课程>/.note-order.json）
+# ---------------------------------------------------------------------------
+# 默认顺序由 sort_key 按「讲次 → 类型 → 文件名」决定；但上传顺序错乱、AI 判错
+# 讲次、或用户就是想按自己的习惯排时，需要一个显式顺序覆盖。顺序只存文件名，
+# 不碰笔记内容；新笔记（不在顺序文件里）按默认排序追加到末尾。
+
+def _note_order_path(course_dir):
+    return os.path.join(course_dir, NOTE_ORDER_FILE)
+
+
+def read_note_order(course_dir):
+    """读手动顺序；文件不存在 / 损坏 / 含非法条目的部分一律忽略（回退默认排序）。"""
+    try:
+        with io.open(_note_order_path(course_dir), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return []
+    order = data.get("order") if isinstance(data, dict) else None
+    if not isinstance(order, list):
+        return []
+    out = []
+    for fn in order:
+        if (isinstance(fn, str) and fn.endswith(".md")
+                and "/" not in fn and "\\" not in fn and ".." not in fn
+                and fn not in out):
+            out.append(fn)
+    return out
+
+
+def _apply_note_order(notes, order):
+    """按手动顺序重排；列表里没有的新笔记保持默认顺序追加在后面。"""
+    if not order:
+        return notes
+    by_file = {n["file"]: n for n in notes}
+    ordered = [by_file[fn] for fn in order if fn in by_file]
+    seen = {n["file"] for n in ordered}
+    ordered.extend(n for n in notes if n["file"] not in seen)
+    return ordered
+
+
+def _write_note_order(course_dir, files):
+    """原子写顺序文件（临时文件 + os.replace）。"""
+    path = _note_order_path(course_dir)
+    fd, tmp = tempfile.mkstemp(prefix=".note-order-", suffix=".tmp", dir=course_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"order": files,
+                       "updatedAt": datetime.datetime.now().isoformat(timespec="seconds")},
+                      fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _default_sort_key_for_file(notes_dir, filename):
+    """单个文件按默认规则算排序键（保存顺序时给"未列出的新笔记"定位用）。"""
+    try:
+        with io.open(os.path.join(notes_dir, filename), encoding="utf-8") as fh:
+            meta, _body = read_frontmatter(fh.read())
+    except OSError:
+        return (1, 0, 3, filename)
+    return sort_key({"file": filename, "meta": meta,
+                     "kind": meta.get("类型") or "课堂笔记"})
+
+
+def reorder_notes(root, course, files):
+    """保存课程笔记的手动显示顺序，返回最终保存的完整顺序。
+
+    `files` 必须是该课程 notes/ 下真实存在的 .md 文件名（可只给一部分：
+    未列出的笔记按默认排序追加到末尾 —— 兼容"排序期间后台又生成了新笔记"）。
+    任何未知/非法文件名都整体拒绝，不写半截。
+    """
+    if not isinstance(course, str) or not course or os.sep in course \
+            or "/" in course or ".." in course:
+        raise ValueError("非法课程名")
+    if not isinstance(files, list):
+        raise ValueError("笔记顺序必须是文件名列表")
+    if len(files) > 2000:
+        raise ValueError("笔记数量过多")
+    notes_dir = os.path.join(root, "data", course, "notes")
+    if not os.path.isdir(notes_dir):
+        raise FileNotFoundError(course)
+    current = [fn for fn in os.listdir(notes_dir)
+               if fn.endswith(".md") and os.path.isfile(os.path.join(notes_dir, fn))]
+    current_set = set(current)
+    order = []
+    for fn in files:
+        if (not isinstance(fn, str) or not fn.endswith(".md")
+                or "/" in fn or "\\" in fn or ".." in fn):
+            raise ValueError("笔记文件名无效")
+        if fn not in current_set:
+            raise ValueError("笔记不存在：%s" % fn)
+        if fn not in order:
+            order.append(fn)
+    missing = [fn for fn in current if fn not in order]
+    missing.sort(key=lambda fn: _default_sort_key_for_file(notes_dir, fn))
+    order.extend(missing)
+    with _NOTES_WRITE_LOCK:
+        _write_note_order(os.path.join(root, "data", course), order)
+    return order
+
+
 def strip_leading_h1(body, title):
     """正文里的第一个 H1 已经拿去做页面标题了，去掉以免重复。"""
     lines = body.splitlines()
@@ -365,9 +481,13 @@ def list_courses(root):
         return courses
     index = load_course_index(root)
 
+    # ★ 跳过隐藏目录（例如 Obsidian 在 data/ 下生成的 `.obsidian`）：
+    #   它不是课程，之前会被当成一门 0 篇笔记的课程显示在左栏、点进去什么也没有。
     folders = {name for name in os.listdir(data_dir)
-               if os.path.isdir(os.path.join(data_dir, name))}
+               if os.path.isdir(os.path.join(data_dir, name))
+               and not name.startswith(".")}
     folders.update(index.keys())
+    folders = {name for name in folders if not name.startswith(".")}
     for name in sorted(folders):
         cdir = os.path.join(data_dir, name)
         notes_dir = os.path.join(cdir, "notes")
@@ -399,6 +519,8 @@ def list_courses(root):
                 "meta": meta,
             })
         notes.sort(key=sort_key)
+        # 用户手动调整过的顺序优先（没有顺序文件 / 新笔记则保持默认排序追加在末尾）
+        notes = _apply_note_order(notes, read_note_order(cdir))
         info = index.get(name, {})
         courses.append({
             "name": name,
@@ -802,8 +924,10 @@ def _parse_courses(root):
     return _parse_courses_file(os.path.join(root, "courses.yaml"))
 
 
-def read_note(root, course, filename):
-    """安全地读取一篇笔记 —— 只允许 data/<course>/notes/<file>.md。"""
+def _note_path(root, course, filename):
+    """安全校验并拼出 `data/<course>/notes/<file>.md` 路径（不检查存在）。"""
+    if not isinstance(course, str) or not isinstance(filename, str):
+        raise ValueError("参数无效")
     if not course or not filename:
         raise ValueError("缺少参数")
     # 防目录穿越：只接受纯文件名，且必须是 .md
@@ -813,8 +937,12 @@ def read_note(root, course, filename):
         raise ValueError("只支持 .md")
     if os.sep in course or "/" in course or ".." in course:
         raise ValueError("非法课程名")
+    return os.path.join(root, "data", course, "notes", filename)
 
-    path = os.path.join(root, "data", course, "notes", filename)
+
+def read_note(root, course, filename):
+    """安全地读取一篇笔记 —— 只允许 data/<course>/notes/<file>.md。"""
+    path = _note_path(root, course, filename)
     if not os.path.isfile(path):
         raise FileNotFoundError(filename)
 
@@ -829,6 +957,82 @@ def read_note(root, course, filename):
         "body": body,
         "linked": linked_notes(root, body),
     }
+
+
+def _split_note_lines(text):
+    """拆成行，并返回正文起始行下标（跳过 YAML frontmatter）。"""
+    lines = text.splitlines(keepends=True)
+    body_start = 0
+    if lines and lines[0].strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                body_start = i + 1
+                break
+    return lines, body_start
+
+
+def rename_note_title(root, course, filename, new_title):
+    """改笔记标题：替换正文第一个 H1（没有 H1 就补一个），其余内容原样保留。
+
+    标题就是页面上显示的名字（`note_title()` 取正文第一个 `# `）——只改这一行，
+    不动 frontmatter（「来源」等关联信息）、不动文件名（回收站/链接/顺序都按文件名），
+    也不动正文其它内容；换行风格（LF/CRLF）原样保留。原子写（临时文件 + replace）。
+    """
+    if not isinstance(new_title, str):
+        raise ValueError("标题必须是文本")
+    title = new_title.strip()
+    if not title:
+        raise ValueError("标题不能为空")
+    if len(title) > NOTE_TITLE_MAX:
+        raise ValueError("标题最多 %d 个字符" % NOTE_TITLE_MAX)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in title):
+        raise ValueError("标题不能包含换行或控制字符")
+
+    path = _note_path(root, course, filename)
+    with _NOTES_WRITE_LOCK:
+        if not os.path.isfile(path):
+            raise FileNotFoundError(filename)
+        with io.open(path, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+
+        lines, body_start = _split_note_lines(text)
+        hit = None
+        for i in range(body_start, len(lines)):
+            if lines[i].strip().startswith("# "):
+                hit = i
+                break
+        if hit is not None:
+            line = lines[hit]
+            ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+            lines[hit] = "# " + title + ending
+        else:
+            insert_at = body_start
+            while insert_at < len(lines) and not lines[insert_at].strip():
+                insert_at += 1
+            block = "# " + title + "\n"
+            if insert_at < len(lines):
+                block += "\n"                 # 已有正文：标题与正文之间留空行
+            elif lines and not lines[-1].endswith(("\n", "\r\n")):
+                lines[-1] = lines[-1] + "\n"
+                block = "\n" + block
+            lines.insert(insert_at, block)
+        new_text = "".join(lines)
+
+        if new_text != text:
+            fd, tmp = tempfile.mkstemp(prefix=".rename-", suffix=".tmp",
+                                       dir=os.path.dirname(path))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(new_text)
+                os.replace(tmp, path)
+                tmp = None
+            finally:
+                if tmp and os.path.exists(tmp):
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+    return {"file": filename, "title": title}
 
 
 def _safe_project_path(root, rel):
@@ -1713,6 +1917,19 @@ class Handler(BaseHTTPRequestHandler):
                                         payload.get("course") or "",
                                         payload.get("file") or "")
                 return self._json(result, 201)
+
+            if path == "/api/notes/rename":
+                # 改笔记标题（正文第一个 H1）；文件名、frontmatter、正文不动
+                return self._json(rename_note_title(
+                    self.root,
+                    payload.get("course") or "",
+                    payload.get("file") or "",
+                    payload.get("title")))
+
+            if path == "/api/notes/reorder":
+                # 保存课程笔记的手动显示顺序（只传文件名列表，可只传一部分）
+                return self._json({"ok": True, "order": reorder_notes(
+                    self.root, payload.get("course") or "", payload.get("files"))})
 
             if path.startswith("/api/trash/") and path.endswith("/restore"):
                 item_id = path[len("/api/trash/"):-len("/restore")].strip("/")

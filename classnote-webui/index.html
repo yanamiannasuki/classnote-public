@@ -364,6 +364,7 @@
   .trash-item small{display:block;color:var(--ink-3);}
   .note-delete{font:inherit;font-size:12px;color:var(--ink-3);text-decoration:underline;text-underline-offset:3px;cursor:pointer;}
   .note-delete:hover{color:#8C2F1D;}
+  .note-delete:disabled{opacity:.35;cursor:default;text-decoration:none;color:var(--ink-3);}
 
   .newcourse{
     margin-top:20px;
@@ -474,6 +475,20 @@
     white-space:nowrap;
   }
   .tick[aria-current="true"] .aux{color:var(--ink-2);}
+  /* 拖动讲次调整顺序：拖动中半透明，目标左右显示插入线 */
+  .tick.dragging{opacity:.35;}
+  .tick.drop-before::before,
+  .tick.drop-after::after{
+    content:"";
+    position:absolute;
+    top:0;
+    bottom:2px;
+    width:2px;
+    background:var(--ink);
+    z-index:2;
+  }
+  .tick.drop-before::before{left:-4px;}
+  .tick.drop-after::after{right:6px;}
 
   /* ---------- 文章 ---------- */
   .doc{max-width:var(--measure);}
@@ -493,9 +508,23 @@
     margin:0;
     line-height:1.35;
   }
+  .doc-title .title-input{
+    font:inherit;
+    font-family:var(--serif);
+    color:var(--ink);
+    padding:1px 8px;
+    border:1px solid var(--rule);
+    background:#fff;
+    width:min(520px, 64vw);
+  }
+  .doc-title .title-input:focus{outline:2px solid var(--ink);outline-offset:-1px;}
+  .doc-title .note-delete{margin-left:8px;}
   .facts{
     display:flex;
     gap:18px;
+    flex-wrap:wrap;
+    row-gap:6px;
+    align-items:baseline;
     color:var(--ink-3);
     font-size:12.5px;
     font-variant-numeric:tabular-nums;
@@ -1066,6 +1095,60 @@ function renderCourses(){
     state.courses.reduce((s,c)=>s+c.notes.length,0) + ' 篇笔记';
 }
 
+let dragNoteFile = null;
+let railDragEndedAt = 0;
+
+function clearDropMarks(){
+  document.querySelectorAll('#rail .tick').forEach(t => t.classList.remove('drop-before', 'drop-after'));
+}
+
+async function reorderNotes(newFiles){
+  if(!state.course) return;
+  try{
+    const r = await fetch('/api/notes/reorder', {
+      method: 'POST', headers: authHeaders({'Content-Type': 'application/json'}),
+      body: JSON.stringify({course: state.course.name, files: newFiles})});
+    const d = await r.json();
+    if(!r.ok || d.error){
+      const hint = r.status === 404
+        ? '（需要重启 classnote 服务后生效：等任务跑完后关闭并重新打开应用）' : '';
+      throw new Error((d.error || ('HTTP ' + r.status)) + hint);
+    }
+    const keep = state.note ? state.note.file : null;
+    await refreshCourses();
+    if(state.course && keep){
+      const found = state.course.notes.find(n => n.file === keep);
+      if(found) state.note = found;
+    }
+    renderRail();
+    syncMoveButtons();
+  }catch(e){
+    alert('调整顺序失败：' + e.message);
+    try{ await refreshCourses(); }catch(_){}
+    renderRail();
+    syncMoveButtons();
+  }
+}
+
+function moveNoteBy(delta){
+  if(!state.course || !state.note) return;
+  const files = state.course.notes.map(n => n.file);
+  const i = files.indexOf(state.note.file);
+  const j = i + delta;
+  if(i < 0 || j < 0 || j >= files.length) return;
+  files[i] = files[j];
+  files[j] = state.note.file;
+  reorderNotes(files);
+}
+
+function syncMoveButtons(){
+  const up = $('noteMoveUp'), dn = $('noteMoveDown');
+  if(!up || !dn || !state.course || !state.note) return;
+  const i = state.course.notes.findIndex(n => n.file === state.note.file);
+  up.disabled = i <= 0;
+  dn.disabled = i < 0 || i >= state.course.notes.length - 1;
+}
+
 function renderRail(){
   const rail = $('rail');
   rail.innerHTML = '';
@@ -1074,13 +1157,55 @@ function renderRail(){
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'tick';
+    b.draggable = true;
+    b.dataset.file = n.file;
     b.setAttribute('aria-current', String(state.note && state.note.file === n.file));
-    b.title = n.title;
+    b.title = n.title + '（可拖动调整顺序）';
     const aux = auxLabel(n);
     b.innerHTML = '<span class="mark"></span>'
       + '<span class="label">'+esc(shortLabel(n))+'</span>'
       + (aux ? '<span class="aux">'+esc(aux)+'</span>' : '');
-    b.addEventListener('click', () => selectNote(n));
+    b.addEventListener('click', () => {
+      if(Date.now() - railDragEndedAt < 300) return;   // 刚拖完的 click 不当作切换
+      selectNote(n);
+    });
+    // 拖动讲次 = 调整显示顺序（同一逻辑也提供「前移 / 后移」按钮）
+    b.addEventListener('dragstart', e => {
+      dragNoteFile = n.file;
+      try{ e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', n.file); }catch(_){}
+      b.classList.add('dragging');
+    });
+    b.addEventListener('dragend', () => {
+      dragNoteFile = null;
+      railDragEndedAt = Date.now();
+      b.classList.remove('dragging');
+      clearDropMarks();
+    });
+    b.addEventListener('dragover', e => {
+      if(!dragNoteFile || dragNoteFile === n.file) return;
+      e.preventDefault();
+      try{ e.dataTransfer.dropEffect = 'move'; }catch(_){}
+      const rect = b.getBoundingClientRect();
+      const after = (e.clientX || 0) > rect.left + rect.width / 2;
+      clearDropMarks();
+      b.classList.add(after ? 'drop-after' : 'drop-before');
+    });
+    b.addEventListener('dragleave', () => b.classList.remove('drop-before', 'drop-after'));
+    b.addEventListener('drop', e => {
+      e.preventDefault();
+      const from = dragNoteFile;
+      clearDropMarks();
+      dragNoteFile = null;
+      if(!from || from === n.file || !state.course) return;
+      const rect = b.getBoundingClientRect();
+      const after = (e.clientX || 0) > rect.left + rect.width / 2;
+      const files = state.course.notes.map(x => x.file).filter(f => f !== from);
+      let idx = files.indexOf(n.file);
+      if(idx < 0) return;
+      if(after) idx += 1;
+      files.splice(idx, 0, from);
+      reorderNotes(files);
+    });
     rail.appendChild(b);
   });
 }
@@ -1176,16 +1301,85 @@ async function selectNote(n){
 
     $('doc').innerHTML =
       '<div class="doc-top">'
-      +   '<h2 class="doc-title">'+esc(d.title)+'</h2>'
-      +   '<div class="facts">'+facts.join('')+'<button class="note-delete" id="trashNoteBtn" type="button">移入回收站</button></div>'
+      +   '<h2 class="doc-title" id="docTitle">'+esc(d.title)+'</h2>'
+      +   '<div class="facts">'+facts.join('')
+      +     '<button class="note-delete" id="noteMoveUp" type="button" title="在讲次条中前移一位">← 前移</button>'
+      +     '<button class="note-delete" id="noteMoveDown" type="button" title="在讲次条中后移一位">后移 →</button>'
+      +     '<button class="note-delete" id="renameNoteBtn" type="button" title="编辑这篇笔记的标题">改标题</button>'
+      +     '<button class="note-delete" id="trashNoteBtn" type="button">移入回收站</button>'
+      +   '</div>'
       + '</div>'
       + '<div class="body">'+mdToHtml(d.body)+'</div>';
     $('trashNoteBtn').addEventListener('click', trashCurrentNote);
+    $('renameNoteBtn').addEventListener('click', startRenameNote);
+    $('noteMoveUp').addEventListener('click', () => moveNoteBy(-1));
+    $('noteMoveDown').addEventListener('click', () => moveNoteBy(1));
+    syncMoveButtons();
     renderOutline();
     window.scrollTo({top:0, behavior:'instant'});
   }catch(e){
     $('doc').innerHTML = '<p class="empty err">读不到这篇笔记：'+esc(e.message)+'</p>';
     renderOutline();
+  }
+}
+
+// ---- 改笔记标题（页面顶部显示的名字 = 正文第一个 H1；只改这一行）----------
+function startRenameNote(){
+  if(!state.course || !state.note) return;
+  const h = $('docTitle');
+  if(!h || h.querySelector('input')) return;
+  const old = state.note.title || h.textContent;
+  h.innerHTML = '<input id="noteTitleInput" class="title-input" type="text" maxlength="200" spellcheck="false">'
+    + '<button class="note-delete" id="noteTitleSave" type="button">保存</button>'
+    + '<button class="note-delete" id="noteTitleCancel" type="button">取消</button>';
+  const input = $('noteTitleInput');
+  input.value = old;
+  const finish = () => {
+    h.textContent = state.note ? state.note.title : old;
+    const btn = $('renameNoteBtn'); if(btn) btn.hidden = false;
+  };
+  if($('renameNoteBtn')) $('renameNoteBtn').hidden = true;
+  $('noteTitleCancel').addEventListener('click', finish);
+  $('noteTitleSave').addEventListener('click', () => saveNoteTitle(input.value, finish));
+  input.addEventListener('keydown', e => {
+    if(e.key === 'Enter'){ e.preventDefault(); saveNoteTitle(input.value, finish); }
+    else if(e.key === 'Escape'){ e.preventDefault(); finish(); }
+  });
+  input.focus();
+  input.select();
+}
+
+async function saveNoteTitle(value, finish){
+  if(!state.course || !state.note) return;
+  const title = (value || '').replace(/\s+/g, ' ').trim();
+  if(!title){
+    alert('标题不能为空');
+    if($('noteTitleInput')) $('noteTitleInput').focus();
+    return;
+  }
+  const btn = $('noteTitleSave');
+  if(btn) btn.disabled = true;
+  try{
+    const r = await fetch('/api/notes/rename', {
+      method: 'POST', headers: authHeaders({'Content-Type': 'application/json'}),
+      body: JSON.stringify({course: state.course.name, file: state.note.file, title: title})});
+    const d = await r.json();
+    if(!r.ok || d.error){
+      const hint = r.status === 404
+        ? '（需要重启 classnote 服务后生效：等任务跑完后关闭并重新打开应用）' : '';
+      throw new Error((d.error || ('HTTP ' + r.status)) + hint);
+    }
+    state.note.title = d.title;
+    const cur = state.course.notes.find(n => n.file === state.note.file);
+    if(cur) cur.title = d.title;
+    finish();
+    renderRail();
+    syncMoveButtons();
+    refreshCourses();                 // 与服务器状态对齐（失败不阻塞）
+  }catch(e){
+    alert('改标题失败：' + e.message);
+    if(btn) btn.disabled = false;
+    if($('noteTitleInput')) $('noteTitleInput').focus();
   }
 }
 
@@ -1246,7 +1440,11 @@ async function refreshCourses(preferredFile){
     }
     // 已经在看这一篇且已加载：不重复拉取（连续两次刷新不会闪烁）
     if(state.note && state.note.file === target.file
-       && state.docKey === again.name + '/' + target.file) return;
+       && state.docKey === again.name + '/' + target.file){
+      state.note = target;
+      syncMoveButtons();
+      return;
+    }
     selectNote(target);
   }
 }

@@ -182,6 +182,7 @@ def test_any_finished_job_refreshes_course_list_and_opens_new_note():
     assert "async function refreshCourses(preferredFile){" in js
     assert "const want = preferredFile && again.notes.some(n => n.file === preferredFile)" in js
     assert "const target = want ? again.notes.find(n => n.file === want)" in js
-    assert "&& state.docKey === again.name + '/' + target.file) return;" in js
+    assert "&& state.docKey === again.name + '/' + target.file){" in js
+    assert "state.note = target;\n      syncMoveButtons();\n      return;" in js
     # pollJob 终态也带新笔记文件名
     assert "await refreshCourses(rel ? rel.split('/').pop() : null);" in js
