@@ -8,6 +8,17 @@
 <script>window.__CN_TOKEN__="__CLASSNOTE_TOKEN__";</script>
 <title>classnote</title>
 <style>
+  #portableTour[hidden], #portableTools[hidden]{display:none!important}
+  #portableTour{position:fixed;inset:0;z-index:10000;overflow:hidden}
+  #tourSpot{position:fixed;pointer-events:none;border:2px solid #e5b63b;border-radius:5px;
+    box-shadow:0 0 0 9999px rgba(15,20,25,.67)}
+  #tourPanel{position:fixed;right:24px;bottom:24px;width:min(370px,calc(100vw - 48px));
+    padding:20px;background:#fff;color:#17181a;border:1px solid #ddd;border-radius:8px;
+    box-shadow:0 8px 32px #0003}
+  #tourPanel h2{margin:4px 0 8px;font-size:22px}
+  #tourPanel p{line-height:1.6}
+  #tourPanel button{margin:4px 8px 0 0;padding:6px 12px;cursor:pointer}
+  #portableTools button{display:block;margin:8px 0}
   /* ---------- 设计令牌 ---------- */
   :root{
     --paper:#FAFAF7;
@@ -693,6 +704,13 @@
       <div class="api-setting-note" id="modelInventory"></div>
       <div id="modelDownloads" aria-live="polite"></div>
     </details>
+    <details class="newcourse" id="portableTools" hidden>
+      <summary>便携版工具</summary>
+      <button type="button" id="openTour">重新查看使用引导</button>
+      <button type="button" id="exportPortable">导出用户数据</button>
+      <button type="button" id="stopPortable">停止本地服务</button>
+      <p id="portableStatus" class="api-setting-note" aria-live="polite"></p>
+    </details>
   </aside>
 
   <main class="main">
@@ -785,6 +803,15 @@
   <aside class="outline" id="outline" aria-label="本讲大纲"></aside>
 </div>
 
+<div id="portableTour" hidden role="dialog" aria-modal="true" aria-labelledby="tourTitle">
+  <div id="tourSpot"></div>
+  <div id="tourPanel">
+    <small id="tourStep"></small><h2 id="tourTitle"></h2><p id="tourText"></p>
+    <button type="button" id="tourBack">上一步</button>
+    <button type="button" id="tourNext">下一步</button>
+    <button type="button" id="tourSkip">跳过</button>
+  </div>
+</div>
 <script>
 // ---------------------------------------------------------------------------
 // 本地令牌：写接口（提交任务 / 上传 / 新建课程 / 取消）必须带这个请求头。
@@ -1590,6 +1617,7 @@ async function refreshRuntime(){
     const r=await fetch('/api/runtime'); const d=await r.json();
     if(!r.ok || d.error) throw new Error(d.error||'状态读取失败');
     state.runtime=d;
+    if(d.portable) initPortableTools();
     const gpu=d.gpu&&d.gpu.available?d.gpu.name+'（显存 '+formatBytes(d.gpu.memoryFreeBytes)+' 可用）':'未检测到 NVIDIA GPU，建议 CPU 模式';
     $('runtimeStatus').textContent='内存 '+formatBytes(d.systemMemoryBytes)+' · CPU 逻辑核心 '+(d.cpuLogicalCount||'未知')+' · 配置设备 '+(d.configuredDevice||'未知')+' · '+gpu+' · 项目磁盘可用 '+formatBytes(d.diskFreeBytes)+(d.diskLow?'（空间偏少）':'');
     $('modelInventory').innerHTML='<p>智能推荐：<strong>'+esc(d.recommendedModel)+'</strong>。'+esc(d.recommendationReason)+'</p>'
@@ -1598,6 +1626,82 @@ async function refreshRuntime(){
     renderModelDownloads();
     fillModelSelect('standaloneModel',d,true); fillModelSelect('courseModel',d,false);
   }catch(e){$('runtimeStatus').textContent='运行状态检查失败：'+e.message;}
+}
+
+let portableInitialized=false, tourIndex=0, tourTarget=null;
+const tourSteps=[
+  ['#toolProcess','处理课程录音','选择课程并上传录音，后台会显示转写和整理进度。'],
+  ['[data-view="standalone"]','单录音处理','临时录音可以独立转写，也可以选择使用 AI 总结。'],
+  ['#runtimeBox > summary','选择 Whisper 模型','展开这里查看硬件推荐，下载模型后即可离线转写。CPU 处理较慢，建议先试推荐模型。'],
+  ['#apiSettingsBox > summary','设置 AI 总结','如需总结，可在这里粘贴并加密保存 API Key。总结会发送转写内容并可能产生费用。'],
+  ['#portableTools > summary','备份与停止','这里可以导出用户数据，或在任务结束后停止服务。之后可从桌面快捷方式重新启动。']
+];
+function positionTour(){
+  if(!tourTarget || $('portableTour').hidden) return;
+  const r=tourTarget.getBoundingClientRect(), spot=$('tourSpot');
+  Object.assign(spot.style,{left:(r.left-3)+'px',top:(r.top-3)+'px',
+    width:(r.width+6)+'px',height:(r.height+6)+'px'});
+}
+function showTourStep(){
+  const step=tourSteps[tourIndex];
+  tourTarget=document.querySelector(step[0]);
+  $('tourStep').textContent=(tourIndex+1)+' / '+tourSteps.length;
+  $('tourTitle').textContent=step[1]; $('tourText').textContent=step[2];
+  $('tourBack').disabled=tourIndex===0;
+  $('tourNext').textContent=tourIndex===tourSteps.length-1?'完成':'下一步';
+  if(tourTarget){tourTarget.scrollIntoView({block:'center',behavior:'instant'}); positionTour();}
+}
+function openTour(){
+  tourIndex=0; $('portableTour').hidden=false; showTourStep(); $('tourNext').focus();
+}
+function closeTour(){
+  $('portableTour').hidden=true; tourTarget=null;
+  try{localStorage.setItem('classnote-portable-tour-v1','done');}catch(e){}
+  $('openTour').focus();
+}
+function initPortableTools(){
+  if(portableInitialized) return;
+  portableInitialized=true; $('portableTools').hidden=false;
+  $('openTour').onclick=openTour;
+  $('tourBack').onclick=()=>{if(tourIndex>0){tourIndex--; showTourStep();}};
+  $('tourNext').onclick=()=>{if(tourIndex===tourSteps.length-1) closeTour(); else{tourIndex++; showTourStep();}};
+  $('tourSkip').onclick=closeTour;
+  window.addEventListener('resize',positionTour);
+  document.addEventListener('scroll',positionTour,true);
+  document.addEventListener('keydown',e=>{
+    if($('portableTour').hidden) return;
+    if(e.key==='Escape'){e.preventDefault(); closeTour();}
+    if(e.key==='Tab'){
+      const buttons=[$('tourBack'),$('tourNext'),$('tourSkip')].filter(b=>!b.disabled);
+      const i=buttons.indexOf(document.activeElement);
+      if(e.shiftKey && i<=0){e.preventDefault(); buttons.at(-1).focus();}
+      else if(!e.shiftKey && i===buttons.length-1){e.preventDefault(); buttons[0].focus();}
+    }
+  });
+  $('exportPortable').onclick=async()=>{
+    if(!confirm('导出课程、录音、笔记、转写、单录音结果和回收站？备份可能包含私人内容，不含 API Key 和模型。')) return;
+    const button=$('exportPortable'); button.disabled=true;
+    $('portableStatus').textContent='正在打包，请保留页面。大文件可能需要较长时间。';
+    try{
+      const r=await fetch('/api/portable/export',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
+      if(!r.ok){const d=await r.json(); throw new Error(d.error||'导出失败');}
+      const url=URL.createObjectURL(await r.blob()), a=document.createElement('a');
+      a.href=url; a.download='classnote-backup.zip'; a.click();
+      setTimeout(()=>URL.revokeObjectURL(url),60000);
+      $('portableStatus').textContent='备份已交给浏览器下载。';
+    }catch(e){$('portableStatus').textContent='导出失败：'+e.message;}
+    finally{button.disabled=false;}
+  };
+  $('stopPortable').onclick=async()=>{
+    if(!confirm('停止 Classnote 本地服务？')) return;
+    try{
+      const r=await fetch('/api/portable/stop',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
+      const d=await r.json(); if(!r.ok) throw new Error(d.error||'停止失败');
+      $('portableStatus').textContent='服务已停止，可以关闭此页面。';
+    }catch(e){$('portableStatus').textContent=e.message;}
+  };
+  let seen=false; try{seen=!!localStorage.getItem('classnote-portable-tour-v1');}catch(e){}
+  if(!seen) openTour();
 }
 
 async function saveApiKey(){

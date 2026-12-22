@@ -1,6 +1,7 @@
 """Build a Windows x64 CPU portable directory from verified local inputs."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -82,17 +83,28 @@ def build(cache, output):
             shutil.copy2(ROOT / "classnote" / name, dest)
         web = app / "classnote-webui"
         web.mkdir(parents=True)
-        for name in ("server.py", "jobs.py", "model_downloads.py", "portable_paths.py",
+        for name in ("server.py", "jobs.py", "model_downloads.py", "portable_paths.py", "portable_data.py",
                      "secrets_store.py", "index.html", "icon.ico", "favicon.png"):
             shutil.copy2(ROOT / "classnote-webui" / name, web / name)
-        for name in ("bootstrap.py", "启动 Classnote.vbs", "创建桌面快捷方式.vbs", "使用说明.md"):
+        for name in ("bootstrap.py", "启动 Classnote.vbs", "创建桌面快捷方式.vbs", "卸载辅助.vbs", "使用说明.md"):
             shutil.copy2(HERE / name, stage / name)
+        (stage / "uninstall.ps1").write_text(
+            (HERE / "uninstall.ps1").read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
         shutil.copy2(ROOT / "LICENSE", stage / "LICENSE")
         shutil.copy2(HERE / "第三方组件说明.md", stage / "第三方组件说明.md")
         shutil.copy2(HERE / "requirements.lock", stage / "第三方依赖.lock")
         subprocess.run([str(runtime / "python.exe"), "-c",
                         "import faster_whisper,ctranslate2,av,numpy,onnxruntime,tokenizers; print('CPU runtime OK')"],
                        check=True)
+        manifest = []
+        for folder in ("app", "runtime", "tools"):
+            for path in sorted((stage / folder).rglob("*")):
+                if path.is_file():
+                    with path.open("rb") as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    manifest.append({"path": path.relative_to(stage).as_posix(), "sha256": digest})
+        (stage / "uninstall-manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
         stage.rename(output)
 
 

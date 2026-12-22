@@ -2152,6 +2152,29 @@ class Handler(BaseHTTPRequestHandler):
             self._body_pending = None          # 请求体已读完，之后回错不需要再丢弃
             payload = json.loads(raw.decode("utf-8")) if raw else {}
 
+            if path == "/api/portable/export" and os.environ.get("CLASSNOTE_CODE_ROOT"):
+                import portable_data
+                cache = os.path.join(self.root, ".cache")
+                if _has_reparse_in_path(self.root, cache):
+                    return self._error("缓存目录包含链接", 409)
+                os.makedirs(cache, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix="export-", dir=cache) as folder:
+                    target = os.path.join(folder, "classnote-backup.zip")
+                    try:
+                        portable_data.export_data(self.root, target)
+                    except ValueError as exc:
+                        return self._error(str(exc), 409)
+                    return self._serve_download(target)
+
+            if path == "/api/portable/stop" and os.environ.get("CLASSNOTE_CODE_ROOT"):
+                import model_downloads
+                if (any(j["state"] in ("queued", "running") for j in _jobs().list_jobs(1000))
+                        or any(t["state"] == "downloading" for t in model_downloads.status())):
+                    return self._error("请先等待任务和模型下载结束", 409)
+                self._json({"stopping": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+
             if path == "/api/models/download":
                 import model_downloads
                 task = model_downloads.start(self.root, payload.get("model"), _jobs(),

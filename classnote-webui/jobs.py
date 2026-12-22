@@ -605,13 +605,20 @@ def runtime_status(root):
     default_downloaded = _model_complete(
         _model_path(root, default_model), default_spec["id"] if default_spec else None)
     ram = _system_memory_bytes()
-    gpu = _gpu_info()
-    recommended, reason = _recommend_model(ram, gpu, configured_device)
+    portable = bool(os.environ.get("CLASSNOTE_CODE_ROOT"))
+    gpu = {"available": False} if portable else _gpu_info()
+    if portable:
+        gib = 1024 ** 3
+        recommended = "small" if ram and ram >= 12 * gib else "base" if ram and ram >= 6 * gib else "tiny"
+        reason = "CPU INT8 便携版根据内存推荐，模型越大通常转写越慢。"
+    else:
+        recommended, reason = _recommend_model(ram, gpu, configured_device)
     try:
         disk_free = shutil.disk_usage(root).free
     except OSError:
         disk_free = None
     return {
+        "portable": portable,
         "models": models,
         "defaultModel": default_model,
         "defaultModelDownloaded": default_downloaded,
