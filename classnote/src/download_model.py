@@ -72,7 +72,10 @@ def download_model_size(model, dest_dir):
     target = dest_dir or os.path.join(project, "models", "faster-whisper-" + model)
     os.makedirs(os.path.dirname(os.path.abspath(target)), exist_ok=True)
     free = shutil.disk_usage(os.path.dirname(os.path.abspath(target))).free
-    required = MODEL_MIN_BYTES[model] + 512 * 1024 * 1024
+    existing = sum(os.path.getsize(os.path.join(base, name))
+                   for base, _dirs, names in os.walk(target) for name in names
+                   if os.path.isfile(os.path.join(base, name)))
+    required = max(0, MODEL_MIN_BYTES[model] - existing) + 512 * 1024 * 1024
     if free < required:
         log("not enough free disk space: %.1f GB free; about %.1f GB recommended"
             % (free / 1024 ** 3, required / 1024 ** 3))

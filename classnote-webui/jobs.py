@@ -639,6 +639,13 @@ def _validate_task_model(root, model):
     return selected
 
 
+def _recheck_model_available(root, model):
+    """在持有任务锁时再次检查模型，避免与界面删除模型交错。"""
+    catalog = {item["id"] for item in WHISPER_MODEL_CATALOG}
+    if not _model_complete(_model_path(root, model), model if model in catalog else None):
+        raise ValueError("模型已不可用，请先下载模型")
+
+
 def _check_disk_space(root, audio_path):
     try:
         free = shutil.disk_usage(root).free
@@ -1881,6 +1888,7 @@ def submit(root, audio_path, course_id, language=None, model=None):
             "_expiresAt": _expiry_iso(),
             "_updated": time.time(),
         }
+        _recheck_model_available(root, actual_model)
         _JOBS[job_id] = record
 
     _append_log(log_abs, "任务已提交：%s（课程 %s）"
@@ -1976,13 +1984,6 @@ def submit_standalone(root, audio_path, language="auto", ai_summary=False, model
     except OSError:
         shutil.rmtree(task_dir, ignore_errors=True)
         raise
-    # 上传暂存文件已复制进独立任务目录，可立即移除，避免重复占用磁盘。
-    upload_root = os.path.abspath(os.path.join(root, ".cache", "uploads"))
-    try:
-        if os.path.commonpath([upload_root, source]) == upload_root:
-            os.unlink(source)
-    except (OSError, ValueError):
-        pass
     stem = os.path.splitext(audio_name)[0]
     log_rel = ".cache/standalone/%s/task.log" % job_id
     log_abs = os.path.join(task_dir, "task.log")
@@ -2012,8 +2013,20 @@ def submit_standalone(root, audio_path, language="auto", ai_summary=False, model
         "_audioRel": _rel_path(root, archived_audio),
         "_updated": now,
     }
-    with _LOCK:
-        _JOBS[job_id] = record
+    try:
+        with _LOCK:
+            _recheck_model_available(root, actual_model)
+            _JOBS[job_id] = record
+    except ValueError:
+        shutil.rmtree(task_dir, ignore_errors=True)
+        raise
+    # 上传暂存文件已复制进独立任务目录，可立即移除，避免重复占用磁盘。
+    upload_root = os.path.abspath(os.path.join(root, ".cache", "uploads"))
+    try:
+        if os.path.commonpath([upload_root, source]) == upload_root:
+            os.unlink(source)
+    except (OSError, ValueError):
+        pass
     _append_log(log_abs, "独立录音任务已提交：%s；AI 总结：%s"
                 % (audio_name, "开启" if ai_summary else "关闭"))
     try:

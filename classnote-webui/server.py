@@ -1964,6 +1964,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"items": list_trash(self.root)})
             if path == "/api/settings":
                 return self._json(api_settings_status(self.root))
+            if path == "/api/models/downloads":
+                import model_downloads
+                return self._json({"downloads": model_downloads.status()})
             if path == "/api/runtime":
                 return self._json(_jobs().runtime_status(self.root))
             if path.startswith("/api/jobs/"):
@@ -2144,6 +2147,22 @@ class Handler(BaseHTTPRequestHandler):
             self._body_pending = None          # 请求体已读完，之后回错不需要再丢弃
             payload = json.loads(raw.decode("utf-8")) if raw else {}
 
+            if path == "/api/models/download":
+                import model_downloads
+                task = model_downloads.start(self.root, payload.get("model"), _jobs(),
+                    lambda root, target: not _has_reparse_in_path(root, target))
+                return self._json(task, 202)
+            if path == "/api/models/delete":
+                import model_downloads
+                try:
+                    result = model_downloads.delete(self.root, payload.get("model"), _jobs(),
+                        lambda root, target: not _has_reparse_in_path(root, target))
+                except OSError:
+                    return self._error("模型文件被占用或无法删除，请检查目录后重试", 409)
+                return self._json(result)
+            if path == "/api/models/download/cancel":
+                import model_downloads
+                return self._json(model_downloads.cancel(payload.get("model")))
             if path == "/api/process":
                 audio = (payload.get("path") or "").strip().strip('"')
                 course_id = (payload.get("courseId") or "").strip()
