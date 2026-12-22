@@ -28,6 +28,33 @@ classnote-webui/_server.log
 classnote-webui/_result.xml
 classnote-webui/*.tmp
 
+# ---- 本机凭据、数据库与备份 ----
+.env
+.env.*
+!.env.example
+credentials.json
+credentials.yaml
+credentials.yml
+secrets.json
+secrets.yaml
+secrets.yml
+*.key
+*.pem
+*.p12
+*.pfx
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
+*.log
+*.zip
+*.7z
+*.tar
+*.tar.gz
+
 # ---- 编辑器 / 系统 ----
 .vscode/
 .idea/
