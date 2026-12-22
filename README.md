@@ -11,6 +11,16 @@
 
 ---
 
+## Windows CPU 便携版
+
+仓库提供 [Windows x64 便携版构建说明](packaging/windows-cpu/构建说明.md)。便携包内置 Python、CPU 转写依赖和 FFmpeg，解压后双击「启动 Classnote.vbs」即可启动。首次使用需在网页中下载 Whisper 模型，CPU 转写速度取决于硬件。
+
+课程、录音和笔记保存在包内 `userdata`。网页提供数据导出和停止服务入口，卸载辅助仅处理清单中未修改的程序文件。AI 总结可选，API Key 通过 Windows 当前用户 DPAPI 加密保存。
+
+当前仓库包含构建脚本和锁定依赖清单，便携二进制需单独构建或从发布附件获取。发布前请核对 [第三方组件许可](packaging/windows-cpu/第三方组件说明.md)。
+
+---
+
 ## 仓库结构
 
 ```
