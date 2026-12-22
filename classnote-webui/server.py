@@ -2581,6 +2581,28 @@ def copy_to_clipboard(text):
         return False
 
 
+def _portable_modern_browser():
+    """Find Edge when Windows has no usable modern HTTP association."""
+    if os.name != "nt" or not os.environ.get("CLASSNOTE_CODE_ROOT"):
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\http\UserChoice") as key:
+            prog_id = str(winreg.QueryValueEx(key, "ProgId")[0]).lower()
+    except OSError:
+        prog_id = ""
+    if prog_id and not prog_id.startswith("ie."):
+        return None
+    for variable in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        base = os.environ.get(variable)
+        if base:
+            candidate = os.path.join(base, "Microsoft", "Edge", "Application", "msedge.exe")
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
 def open_url(url):
     """用系统默认浏览器打开 URL。
 
@@ -2591,6 +2613,15 @@ def open_url(url):
       所以启动器坚持用 .cmd，本函数只作为 `--open` 时的尽力而为。
     """
     ok = False
+    browser = _portable_modern_browser()
+    if browser:
+        try:
+            subprocess.Popen([browser, url], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return True
+        except OSError:
+            pass
     try:
         import webbrowser
         ok = bool(webbrowser.open(url))
