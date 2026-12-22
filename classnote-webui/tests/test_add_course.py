@@ -11,10 +11,16 @@
 
 测试全部在 tmp_path 里做，不碰真实课程数据。
 """
+import os
+import shutil
+import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
+
+CLASSNOTE = Path(__file__).resolve().parent.parent.parent / "classnote"
 
 
 BASE_YAML = """\
@@ -374,3 +380,329 @@ def test_concurrent_same_id_only_one_wins(project, server):
     _defaults, courses = parse(project, server)
     ids = [c["id"] for c in courses]
     assert ids.count("race-course") == 1, "配置里出现了重复条目：%r" % ids
+
+
+# ---------------------------------------------------------------------------
+# 提示词写入：同目录临时文件 + 原子发布（2026-12-22 审查修复）
+# ---------------------------------------------------------------------------
+
+def _prompt_temp_files(project):
+    return sorted(p.name for p in (project / "prompts" / "courses").glob(".prompt-*"))
+
+
+def test_prompt_write_failure_leaves_no_fragment_and_retry_works(project, server,
+                                                                 monkeypatch):
+    """提示词写到一半失败：不留半截文件、不留临时文件、配置不变、回滚干净、重试成功。"""
+    before = read_yaml(project)
+    prompts_dir = project / "prompts" / "courses"
+
+    real_mkstemp = server.tempfile.mkstemp
+    real_fdopen = server.os.fdopen
+    prompt_fds = []
+
+    def tracked_mkstemp(*a, **k):
+        fd, path = real_mkstemp(*a, **k)
+        if k.get("prefix") == ".prompt-":
+            prompt_fds.append(fd)
+        return fd, path
+
+    def failing_fdopen(fd, *a, **k):
+        real_file = real_fdopen(fd, *a, **k)
+        if fd not in prompt_fds:
+            return real_file
+
+        class _HalfWriter:
+            """写 10 个字符后模拟磁盘写满（fd 由真实文件持有，__exit__ 负责关闭）。"""
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                real_file.close()
+                return False
+
+            def write(self, s):
+                real_file.write(s[:10])
+                real_file.flush()
+                raise OSError(28, "模拟磁盘写满")
+
+            def flush(self):
+                pass
+
+            def fileno(self):
+                return real_file.fileno()
+
+        return _HalfWriter()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(server.tempfile, "mkstemp", tracked_mkstemp)
+        scoped.setattr(server.os, "fdopen", failing_fdopen)
+        with pytest.raises(OSError):
+            server.add_course(str(project), "halfway", "写一半的课", "写一半的课")
+
+    assert prompt_fds, "测试没走到提示词写入路径"
+    assert read_yaml(project) == before, "写失败时配置不能变"
+    assert not (prompts_dir / "halfway.md").exists(), "不能留下半截提示词"
+    assert _prompt_temp_files(project) == [], "临时文件必须清理干净"
+    for sub in ("data/写一半的课", "transcripts/写一半的课", "audio/写一半的课"):
+        assert_gone(project / sub)
+
+    # 失败后重试必须成功（不会被残片/"提示词文件已存在"挡住）
+    info = server.add_course(str(project), "halfway", "写一半的课", "写一半的课")
+    assert info["id"] == "halfway"
+    prompt = prompts_dir / "halfway.md"
+    assert prompt.is_file()
+    template = (prompts_dir / "_template.md").read_text(encoding="utf-8")
+    assert prompt.read_text(encoding="utf-8") == template.replace("<在这里填课程名>", "写一半的课")
+    assert _prompt_temp_files(project) == []
+    _defaults, courses = parse(project, server)
+    assert "halfway" in [c["id"] for c in courses]
+
+
+def test_prompt_replace_failure_rolls_back_and_retry_works(project, server,
+                                                           monkeypatch):
+    """临时文件写好但最终发布（rename/link）失败：提示词/临时文件都不留，重试成功。"""
+    before = read_yaml(project)
+    prompts_dir = project / "prompts" / "courses"
+    target = os.path.normcase(os.path.abspath(str(prompts_dir / "replacefail.md")))
+    op_name = "rename" if os.name == "nt" else "link"
+    real_op = getattr(os, op_name)
+
+    def failing_op(src, dst, *a, **k):
+        if os.path.normcase(os.path.abspath(str(dst))) == target:
+            raise PermissionError(13, "模拟发布失败", str(dst))
+        return real_op(src, dst, *a, **k)
+
+    monkeypatch.setattr(server, "ATOMIC_WRITE_RETRY_DELAY", 0.0)   # 不真的等重试退避
+    with monkeypatch.context() as scoped:
+        scoped.setattr(server.os, op_name, failing_op)
+        with pytest.raises(OSError):
+            server.add_course(str(project), "replacefail", "替换失败的课", "替换失败的课")
+
+    assert read_yaml(project) == before
+    assert not (prompts_dir / "replacefail.md").exists()
+    assert _prompt_temp_files(project) == [], "发布失败后临时文件要清掉"
+    for sub in ("data/替换失败的课", "transcripts/替换失败的课", "audio/替换失败的课"):
+        assert_gone(project / sub)
+
+    info = server.add_course(str(project), "replacefail", "替换失败的课", "替换失败的课")
+    assert info["id"] == "replacefail"
+    assert (prompts_dir / "replacefail.md").is_file()
+    assert _prompt_temp_files(project) == []
+
+
+def test_existing_prompt_is_never_overwritten(project, server):
+    """已有同名提示词：预检拒绝且内容/配置/目录不变；发布函数在竞态下也不覆盖。"""
+    before = read_yaml(project)
+    prompts_dir = project / "prompts" / "courses"
+    taken = prompts_dir / "taken.md"
+    user_text = "# 用户自己写的提示词\n\n不要覆盖我。\n"
+    taken.write_text(user_text, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="提示词文件已存在"):
+        server.add_course(str(project), "taken", "占用的课", "占用的课")
+
+    assert taken.read_text(encoding="utf-8") == user_text
+    assert read_yaml(project) == before
+    for sub in ("data/占用的课", "transcripts/占用的课", "audio/占用的课"):
+        assert not (project / sub).exists(), "预检失败时不能建目录：%s" % sub
+    assert _prompt_temp_files(project) == []
+
+    # 已有同名文件时，发布函数自身也拒绝（不依赖调用方的预检）
+    with pytest.raises(ValueError, match="提示词文件已存在"):
+        server._publish_prompt_file(str(taken), "prompts/courses/taken.md", "覆盖内容\n")
+    assert taken.read_text(encoding="utf-8") == user_text
+    assert _prompt_temp_files(project) == []
+
+
+def test_prompt_publish_race_does_not_overwrite(project, server, monkeypatch):
+    """真实竞态窗口：预检通过后、发布前目标文件被创建 → 必须失败，不能覆盖用户文件。"""
+    before = read_yaml(project)
+    prompts_dir = project / "prompts" / "courses"
+    target = prompts_dir / "race2.md"
+    op_name = "rename" if os.name == "nt" else "link"
+    real_op = getattr(os, op_name)
+    key = os.path.normcase(os.path.abspath(str(target)))
+    injected = {"n": 0}
+
+    def racing(src, dst, *a, **k):
+        if os.path.normcase(os.path.abspath(str(dst))) == key and injected["n"] == 0:
+            injected["n"] += 1
+            Path(dst).write_text("# 用户提示词（竞态注入）\n", encoding="utf-8")
+        return real_op(src, dst, *a, **k)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(server.os, op_name, racing)
+        with pytest.raises(ValueError, match="提示词文件已存在"):
+            server.add_course(str(project), "race2", "竞态课", "竞态课")
+
+    assert injected["n"] == 1, "测试没有命中发布竞态窗口"
+    assert target.read_text(encoding="utf-8") == "# 用户提示词（竞态注入）\n", \
+        "用户提示词被原子发布覆盖了"
+    assert read_yaml(project) == before
+    for sub in ("data/竞态课", "transcripts/竞态课", "audio/竞态课"):
+        assert not (project / sub).exists()
+    assert _prompt_temp_files(project) == [], "竞态失败后临时文件要清理"
+
+
+def test_prompt_transient_publish_failure_is_retried(project, server, monkeypatch):
+    """发布遇到 Windows 瞬时占用（杀软/索引器）：退避重试后成功，不再一次就失败。"""
+    prompts_dir = project / "prompts" / "courses"
+    target = prompts_dir / "retry2.md"
+    op_name = "rename" if os.name == "nt" else "link"
+    real_op = getattr(os, op_name)
+    key = os.path.normcase(os.path.abspath(str(target)))
+    calls = {"n": 0}
+
+    def flaky(src, dst, *a, **k):
+        if os.path.normcase(os.path.abspath(str(dst))) == key:
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise PermissionError(13, "模拟瞬时占用（WinError 32）", str(dst))
+        return real_op(src, dst, *a, **k)
+
+    monkeypatch.setattr(server, "ATOMIC_WRITE_RETRY_DELAY", 0.0)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(server.os, op_name, flaky)
+        info = server.add_course(str(project), "retry2", "重试课", "重试课")
+
+    assert info["id"] == "retry2"
+    assert calls["n"] == 3, "瞬时占用应重试到第 3 次成功，实际尝试 %d 次" % calls["n"]
+    assert target.is_file() and "重试课" in target.read_text(encoding="utf-8")
+    assert _prompt_temp_files(project) == []
+
+
+def test_prompt_fsync_failure_rolls_back(project, server, monkeypatch):
+    """fsync 失败不能被静默吞掉：回滚干净、配置不变，重试成功。"""
+    before = read_yaml(project)
+    prompts_dir = project / "prompts" / "courses"
+
+    def boom(fd):
+        raise OSError(5, "模拟 fsync EIO")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(server.os, "fsync", boom)
+        with pytest.raises(OSError):
+            server.add_course(str(project), "fsyncfail", "同步失败的课", "同步失败的课")
+
+    assert read_yaml(project) == before
+    assert not (prompts_dir / "fsyncfail.md").exists()
+    assert _prompt_temp_files(project) == []
+    for sub in ("data/同步失败的课", "transcripts/同步失败的课", "audio/同步失败的课"):
+        assert not (project / sub).exists()
+    info = server.add_course(str(project), "fsyncfail", "同步失败的课", "同步失败的课")
+    assert info["id"] == "fsyncfail"
+    assert (prompts_dir / "fsyncfail.md").is_file()
+
+
+def test_makedirs_partial_failure_rolls_back_parent_dirs(project, server, monkeypatch):
+    """建目录时外层成功、内层失败：已建的父目录也必须回滚（旧实现会留空壳）。"""
+    before = read_yaml(project)
+    real_makedirs = os.makedirs
+    target_notes = os.path.normcase(
+        os.path.abspath(str(project / "data" / "半成品课" / "notes")))
+    injected = {"n": 0}
+
+    def half_boom(path, *a, **k):
+        if (os.path.normcase(os.path.abspath(str(path))) == target_notes
+                and injected["n"] == 0):
+            injected["n"] += 1
+            real_makedirs(os.path.dirname(str(path)), exist_ok=True)  # 外层先建好
+            raise OSError(28, "模拟内层创建失败")
+        return real_makedirs(path, *a, **k)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(server.os, "makedirs", half_boom)
+        with pytest.raises(OSError):
+            server.add_course(str(project), "halfmade", "半成品课", "半成品课")
+
+    assert injected["n"] == 1, "测试没有命中内层目录创建"
+    assert read_yaml(project) == before
+    assert not (project / "data" / "半成品课").exists(), "已建的父目录空壳没有回滚"
+    assert not (project / "prompts" / "courses" / "halfmade.md").exists()
+    assert _prompt_temp_files(project) == []
+
+    info = server.add_course(str(project), "halfmade", "半成品课", "半成品课")
+    assert info["id"] == "halfmade"
+    assert (project / "data" / "半成品课" / "notes").is_dir()
+
+
+
+# ---------------------------------------------------------------------------
+# 写入目录经过符号链接 / NTFS Junction：拒绝，不往项目外写（2026-12-22 加固）
+# ---------------------------------------------------------------------------
+
+def _make_junction(link, target):
+    os.makedirs(os.path.dirname(os.path.abspath(str(link))), exist_ok=True)
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                       capture_output=True)
+    return r.returncode == 0
+
+
+def _remove_junction(link):
+    if os.path.isdir(str(link)):
+        subprocess.run(["cmd", "/c", "rmdir", str(link)], capture_output=True)
+
+
+def _junction_project(tmp_path, sub):
+    """建一个最小项目，并把 `<sub>` 设为指向项目外的 Junction。"""
+    root = tmp_path / "jproj"
+    (root / "data").mkdir(parents=True)
+    (root / "prompts" / "courses").mkdir(parents=True)
+    (root / "src").mkdir()
+    src = CLASSNOTE / "src" / "summarize.py"
+    if src.is_file():
+        shutil.copy2(str(src), str(root / "src" / "summarize.py"))
+    (root / "prompts" / "courses" / "_template.md").write_text(TEMPLATE, encoding="utf-8")
+    (root / "courses.yaml").write_text(BASE_YAML, encoding="utf-8")
+
+    outside = tmp_path / ("outside_" + sub.replace("/", "_"))
+    outside.mkdir()
+    if sub == "prompts/courses":
+        # 模板挪到"项目外"，让 junction 下的 prompts/courses 看起来是完整的
+        (outside / "_template.md").write_text(TEMPLATE, encoding="utf-8")
+        shutil.rmtree(str(root / "prompts" / "courses"))
+    elif (root / sub).is_dir():
+        os.rmdir(str(root / sub))          # 空目录（data）先让位给 Junction
+    link = root / sub
+    ok = _make_junction(link, outside)
+    return root, outside, link, ok
+
+
+@pytest.mark.parametrize("sub", ["audio", "transcripts", "data", "prompts/courses"])
+def test_add_course_rejects_junction_write_dirs(tmp_path, server, sub):
+    """data / transcripts / audio / prompts 任一层是 Junction：拒绝创建，项目外不落东西。"""
+    root, outside, link, ok = _junction_project(tmp_path, sub)
+    try:
+        if not ok:
+            pytest.skip("本环境不能创建 NTFS Junction")
+        before = read_yaml(root)
+        with pytest.raises(ValueError, match="符号链接或目录联接"):
+            server.add_course(str(root), "junc", "链接课", "链接课")
+        assert read_yaml(root) == before, "配置不能变"
+        assert not (outside / "junc.md").exists(), "提示词不能写到项目外"
+        assert not (outside / "链接课").exists(), "目录不能建到项目外"
+        assert not (root / "data" / "链接课").exists()
+        assert not (root / "audio" / "链接课").exists()
+        assert not (root / "transcripts" / "链接课").exists()
+        assert not list(outside.glob(".prompt-*")), "项目外不能留临时文件"
+    finally:
+        _remove_junction(link)
+
+
+def test_add_course_recovers_after_junction_removed(tmp_path, server):
+    """去掉 Junction 后可以正常创建（拒绝没有留下任何残留/配置改动）。"""
+    root, outside, link, ok = _junction_project(tmp_path, "audio")
+    try:
+        if not ok:
+            pytest.skip("本环境不能创建 NTFS Junction")
+        with pytest.raises(ValueError, match="符号链接或目录联接"):
+            server.add_course(str(root), "junc", "链接课", "链接课")
+    finally:
+        _remove_junction(link)
+    info = server.add_course(str(root), "junc", "链接课", "链接课")
+    assert info["id"] == "junc"
+    assert (root / "audio" / "链接课").is_dir()
+    assert (root / "prompts" / "courses" / "junc.md").is_file()
+    _defaults, courses = parse(root, server)
+    assert "junc" in [c["id"] for c in courses]
+    assert not (outside / "链接课").exists()

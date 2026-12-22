@@ -50,6 +50,7 @@ import json
 import os
 import queue
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -255,8 +256,9 @@ def _course_work_dir(root, job_id):
 
 _JOB_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 
-# Windows 文件属性：重解析点（符号链接、NTFS Junction、挂载点…）
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+# Windows 重解析点里只有 name-surrogate 位（0x20000000）表示"指向另一个路径"
+# （symlink / junction / mount point）；OneDrive 云占位符不算链接，见 _is_reparse_point。
+_NAME_SURROGATE_BIT = 0x20000000
 
 
 def _safe_job_id(job_id):
@@ -274,26 +276,24 @@ def _safe_job_id(job_id):
 
 
 def _is_reparse_point(path):
-    """路径本身是否是符号链接 / NTFS Junction / 其他重解析点。
+    """路径本身是否是符号链接 / NTFS Junction（指向另一个路径的重解析点）。
 
     ★ 为什么不能只用 `os.path.islink()`：Windows 上目录联接（`mklink /J`，
       普通用户即可创建）在 `islink()` 下返回 **False**，但 `realpath()` 会
       跟着它走进去。只查 symlink 挡不住 Junction 把 `.cache/standalone/<id>`
       换成指向 `data/` 或项目外的目录。
+    ★ 只认 name-surrogate 位（0x20000000）：OneDrive / 云占位符也带
+      FILE_ATTRIBUTE_REPARSE_POINT(0x400) 但不是链接，按 0x400 判会把 OneDrive 里
+      的目录误判成 Junction，导致任务目录永远删不掉/孤儿扫描失效（2026-12-22 审查）。
     """
     try:
-        if os.path.islink(path):
-            return True
-        isjunction = getattr(os.path, "isjunction", None)
-        if isjunction is not None and isjunction(path):
-            return True
-        if os.name == "nt":
-            attrs = getattr(os.lstat(path), "st_file_attributes", 0)
-            if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
-                return True
+        st = os.lstat(path)
     except OSError:
         return False
-    return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    tag = getattr(st, "st_reparse_tag", 0) or 0
+    return bool(tag & _NAME_SURROGATE_BIT) if tag else False
 
 
 def _has_reparse_in_path(root, path):
@@ -1311,7 +1311,16 @@ def _atomic_write_json(path, payload):
 
 
 def _persist():
-    """把任务表的关键字段写入状态文件。失败不影响任务本身。"""
+    """把任务表的关键字段写入状态文件。失败不影响任务本身。
+
+    ★ 取快照与写文件必须在**同一把锁**内完成（2026-12-22 审查修复）：
+      旧写法在 `with _LOCK:` 里取完快照就释放，再到锁外 `_atomic_write_json`。
+      并发下可能出现：A 取旧快照 → B 取新快照并先写 → A 后写旧快照
+      → 最终状态文件反而是旧状态（丢新任务、丢更新字段），重启恢复就错了。
+      `_LOCK` 是 RLock（`_finish()` 等可能已持锁再调用 `_persist()`），
+      把整个「取快照 + 原子写」包进锁里既串行化了写入顺序，也不会自锁。
+      写文件只是一个小 JSON（几十 KB 内），持锁时间可接受。
+    """
     with _LOCK:
         root = _STATE_ROOT
         if not root:
@@ -1325,16 +1334,16 @@ def _persist():
             jobs.append(item)
         payload = {"version": 1, "savedAt": _now_str(), "jobs": jobs}
 
-    try:
-        _atomic_write_json(_state_path(root), payload)
-    except OSError as exc:
-        # 落盘失败只是丢历史，不该把正在跑的任务搞挂
         try:
-            _append_log(os.path.join(root, "logs",
-                                     "webui-state.log"),
-                        "⚠️ 任务状态持久化失败：%s" % exc)
-        except OSError:
-            pass
+            _atomic_write_json(_state_path(root), payload)
+        except OSError as exc:
+            # 落盘失败只是丢历史，不该把正在跑的任务搞挂
+            try:
+                _append_log(os.path.join(root, "logs",
+                                         "webui-state.log"),
+                            "⚠️ 任务状态持久化失败：%s" % exc)
+            except OSError:
+                pass
 
 
 def _restore_locked():
@@ -1641,7 +1650,9 @@ def _run_job(record):
     # ★ 截断判定：summarize.py 在 finish_reason == "length" 时会打印固定标记
     #   `FINISH_REASON=length`。任务仍然算 done（笔记本身有效），
     #   但要带上 partial 标记 —— 否则用户会以为拿到的是完整笔记。
-    record["_partial"] = _log_has_marker(log_abs, "FINISH_REASON=length")
+    # 与其它状态字段一致：修改记录字段时持锁（`_finish` 随后也会落盘）
+    with _LOCK:
+        record["_partial"] = _log_has_marker(log_abs, "FINISH_REASON=length")
     if record["_partial"]:
         _append_log(log_abs, "⚠️ 笔记被 max_tokens 截断，状态标记为 partial")
 
@@ -1871,7 +1882,6 @@ def submit(root, audio_path, course_id, language=None, model=None):
             "_updated": time.time(),
         }
         _JOBS[job_id] = record
-        _prune_locked()
 
     _append_log(log_abs, "任务已提交：%s（课程 %s）"
                 % (audio_name, course["name"]))
@@ -1885,9 +1895,16 @@ def submit(root, audio_path, course_id, language=None, model=None):
     except queue.Full:
         with _LOCK:
             _JOBS.pop(job_id, None)
+            # 记录在入队前已进过 _JOBS：若期间别的线程 _persist 过，状态文件里会有这条
+            # 被拒任务（重启后变成 ghost / interrupted）。回滚与重新落盘在同一把锁内，
+            # 避免留下 ghost；也不能在失败时顺带剪掉旧历史（_prune_locked 在入队成功后）。
+            _persist()
         raise JobQueueFull(
             "排队已满（最多 %d 个任务），请等前面的任务跑完再提交"
             % MAX_QUEUED_JOBS)
+    with _LOCK:
+        # ★ 剪枝放在入队成功之后：入队失败要回滚记录，不能顺带剪掉无关的旧历史
+        _prune_locked()
     _ensure_worker()
     _persist()
     return job_id
@@ -1997,7 +2014,6 @@ def submit_standalone(root, audio_path, language="auto", ai_summary=False, model
     }
     with _LOCK:
         _JOBS[job_id] = record
-        _prune_locked()
     _append_log(log_abs, "独立录音任务已提交：%s；AI 总结：%s"
                 % (audio_name, "开启" if ai_summary else "关闭"))
     try:
@@ -2005,8 +2021,14 @@ def submit_standalone(root, audio_path, language="auto", ai_summary=False, model
     except queue.Full:
         with _LOCK:
             _JOBS.pop(job_id, None)
+            # ★ 先在锁内纠正状态文件（避免 ghost），再慢慢清理任务目录：
+            #   旧顺序先 rmtree 再 _persist，大音频 rmtree 期间崩溃会把 ghost 留成 interrupted。
+            _persist()
         shutil.rmtree(task_dir, ignore_errors=True)
         raise JobQueueFull("排队已满（最多 %d 个任务），请稍后再试" % MAX_QUEUED_JOBS)
+    with _LOCK:
+        # ★ 剪枝放在入队成功之后：失败回滚不能顺带剪掉旧历史
+        _prune_locked()
     _ensure_worker()
     _persist()
     return job_id

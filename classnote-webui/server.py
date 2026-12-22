@@ -55,6 +55,7 @@
 """
 import argparse
 import datetime
+import errno
 import ipaddress
 import io
 import json
@@ -62,6 +63,7 @@ import os
 import re
 import secrets
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -343,9 +345,14 @@ def _note_order_path(course_dir):
 
 
 def read_note_order(course_dir):
-    """读手动顺序；文件不存在 / 损坏 / 含非法条目的部分一律忽略（回退默认排序）。"""
+    """读手动顺序；文件不存在 / 损坏 / 含非法条目 / 经过链接时一律忽略（回退默认排序）。"""
+    if _is_reparse_point(course_dir):
+        return []
+    path = _note_order_path(course_dir)
+    if _is_reparse_point(path):
+        return []
     try:
-        with io.open(_note_order_path(course_dir), encoding="utf-8") as fh:
+        with io.open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except (OSError, ValueError, TypeError):
         return []
@@ -354,9 +361,9 @@ def read_note_order(course_dir):
         return []
     out = []
     for fn in order:
-        if (isinstance(fn, str) and fn.endswith(".md")
+        if (isinstance(fn, str) and fn.endswith(".md") and not fn.startswith(".")
                 and "/" not in fn and "\\" not in fn and ".." not in fn
-                and fn not in out):
+                and ":" not in fn and fn not in out):
             out.append(fn)
     return out
 
@@ -373,8 +380,16 @@ def _apply_note_order(notes, order):
 
 
 def _write_note_order(course_dir, files):
-    """原子写顺序文件（临时文件 + os.replace）。"""
+    """原子写顺序文件（临时文件 + os.replace）。
+
+    路径经过符号链接 / NTFS Junction 时拒绝（含已有顺序文件被换成链接的情况），
+    避免把顺序写到项目外或覆盖链接目标。
+    """
+    if _is_reparse_point(course_dir):
+        raise ValueError("路径包含符号链接或目录联接，已拒绝")
     path = _note_order_path(course_dir)
+    if _is_reparse_point(path):
+        raise ValueError("路径包含符号链接或目录联接，已拒绝")
     fd, tmp = tempfile.mkstemp(prefix=".note-order-", suffix=".tmp", dir=course_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -382,6 +397,8 @@ def _write_note_order(course_dir, files):
                        "updatedAt": datetime.datetime.now().isoformat(timespec="seconds")},
                       fh, ensure_ascii=False, indent=2)
             fh.write("\n")
+        if _is_reparse_point(path):
+            raise ValueError("路径包含符号链接或目录联接，已拒绝")
         os.replace(tmp, path)
         tmp = None
     finally:
@@ -409,25 +426,39 @@ def reorder_notes(root, course, files):
     `files` 必须是该课程 notes/ 下真实存在的 .md 文件名（可只给一部分：
     未列出的笔记按默认排序追加到末尾 —— 兼容"排序期间后台又生成了新笔记"）。
     任何未知/非法文件名都整体拒绝，不写半截。
+    ★ 课程名/文件名走与 `_note_path` 相同的严格校验；课程目录、notes 目录、
+      顺序文件路径上任何一层是符号链接 / NTFS Junction 都拒绝。
     """
-    if not isinstance(course, str) or not course or os.sep in course \
-            or "/" in course or ".." in course:
-        raise ValueError("非法课程名")
+    _validate_note_course(course)
     if not isinstance(files, list):
         raise ValueError("笔记顺序必须是文件名列表")
     if len(files) > 2000:
         raise ValueError("笔记数量过多")
-    notes_dir = os.path.join(root, "data", course, "notes")
+    root_abs = os.path.abspath(str(root))
+    course_dir = os.path.join(root_abs, "data", course)
+    notes_dir = os.path.join(course_dir, "notes")
+    order_path = _note_order_path(course_dir)
+    if (_has_reparse_in_path(root_abs, notes_dir)
+            or _has_reparse_in_path(root_abs, order_path)):
+        raise ValueError("路径包含符号链接或目录联接，已拒绝")
     if not os.path.isdir(notes_dir):
         raise FileNotFoundError(course)
-    current = [fn for fn in os.listdir(notes_dir)
-               if fn.endswith(".md") and os.path.isfile(os.path.join(notes_dir, fn))]
+    current = []
+    for fn in sorted(os.listdir(notes_dir)):
+        # 与 list_courses / read_note 同一套名校验：列出来的笔记才参与排序，
+        # 避免一条超长/隐藏名把整单 reorder 拒掉
+        try:
+            _validate_note_filename(fn)
+        except ValueError:
+            continue
+        path = os.path.join(notes_dir, fn)
+        if _is_reparse_point(path) or not os.path.isfile(path):
+            continue
+        current.append(fn)
     current_set = set(current)
     order = []
     for fn in files:
-        if (not isinstance(fn, str) or not fn.endswith(".md")
-                or "/" in fn or "\\" in fn or ".." in fn):
-            raise ValueError("笔记文件名无效")
+        _validate_note_filename(fn)
         if fn not in current_set:
             raise ValueError("笔记不存在：%s" % fn)
         if fn not in order:
@@ -436,7 +467,7 @@ def reorder_notes(root, course, files):
     missing.sort(key=lambda fn: _default_sort_key_for_file(notes_dir, fn))
     order.extend(missing)
     with _NOTES_WRITE_LOCK:
-        _write_note_order(os.path.join(root, "data", course), order)
+        _write_note_order(course_dir, order)
     return order
 
 
@@ -473,29 +504,53 @@ def load_course_index(root):
     return index
 
 
+def _listable_course_name(name):
+    """课程目录名能否作为课程列出（与笔记读取用同一套名校验，隐藏名不算）。"""
+    if not isinstance(name, str) or name.startswith("."):
+        return False
+    try:
+        _validate_note_course(name)
+    except ValueError:
+        return False
+    return True
+
+
 def list_courses(root):
     """扫描 data/<课程>/notes/*.md。"""
     data_dir = os.path.join(root, "data")
     courses = []
     if not os.path.isdir(data_dir):
         return courses
+    # data/ 本身是符号链接 / Junction：不沿它去列项目外目录（与笔记读取的拒绝口径一致）
+    if _has_reparse_in_path(root, data_dir):
+        return courses
     index = load_course_index(root)
 
-    # ★ 跳过隐藏目录（例如 Obsidian 在 data/ 下生成的 `.obsidian`）：
-    #   它不是课程，之前会被当成一门 0 篇笔记的课程显示在左栏、点进去什么也没有。
+    # ★ 跳过隐藏目录（例如 Obsidian 在 data/ 下生成的 `.obsidian`）、
+    #   名字非法的目录、以及符号链接 / NTFS Junction 指向的目录。
+    #   这些都不是正常课程；之前会被当成课程显示在左栏，点进去什么也没有。
     folders = {name for name in os.listdir(data_dir)
-               if os.path.isdir(os.path.join(data_dir, name))
-               and not name.startswith(".")}
-    folders.update(index.keys())
-    folders = {name for name in folders if not name.startswith(".")}
+               if _listable_course_name(name)
+               and os.path.isdir(os.path.join(data_dir, name))
+               and not _is_reparse_point(os.path.join(data_dir, name))}
+    folders.update(name for name in index.keys()
+                   if _listable_course_name(name)
+                   and not _is_reparse_point(os.path.join(data_dir, name)))
     for name in sorted(folders):
         cdir = os.path.join(data_dir, name)
         notes_dir = os.path.join(cdir, "notes")
+        readable_notes = os.path.isdir(notes_dir) and not _is_reparse_point(notes_dir)
         notes = []
-        for fn in sorted(os.listdir(notes_dir)) if os.path.isdir(notes_dir) else []:
-            if not fn.endswith(".md"):
+        for fn in sorted(os.listdir(notes_dir)) if readable_notes else []:
+            # 与 read_note / rename / reorder 同一套名校验：列出来的笔记必须读得到、
+            # 改得了、排得动（隐藏名 / 超长名（>240）/ 含 `..` 等不再列出，也不再拖累排序）
+            try:
+                _validate_note_filename(fn)
+            except ValueError:
                 continue
             path = os.path.join(notes_dir, fn)
+            if _is_reparse_point(path):
+                continue
             try:
                 stat = os.stat(path)
             except OSError:
@@ -725,6 +780,102 @@ def rollback_created(created, retries=None, delay=None):
     return leftovers
 
 
+def _remove_quietly(path, retries=3, delay=0.02):
+    """尽力删除一个临时文件：失败重试几次；仍失败就写 stderr 提醒（不静默留垃圾）。"""
+    for attempt in range(1, retries + 1):
+        try:
+            os.unlink(path)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt < retries:
+                time.sleep(delay * attempt)
+    try:
+        sys.stderr.write("  ⚠️ 临时文件清理失败（可手动删除）：%s\n" % path)
+    except Exception:                       # noqa: BLE001
+        pass
+    return False
+
+
+def _publish_prompt_file(prompt_abs, prompt_rel, prompt_body):
+    """把课程提示词写入同目录临时文件，再**原子且不覆盖**地发布；失败清理临时文件。
+
+    ★ 旧写法直接 `open(prompt_abs, "w")`：写到一半失败（磁盘满 / 权限 / 杀软占用）会在
+      prompts/courses/ 留下一截残片；它当时还没进回滚清单，回滚不会删，重试又被
+      「提示词文件已存在」挡住 —— 课程建不出来还得手工清理。
+    ★ 发布不用 `os.replace`（它会覆盖目标）：Windows 用 `os.rename`（目标存在时原子报
+      FileExistsError、保留目标），其它平台用 `os.link`（原子的"仅当不存在时创建"）再删
+      临时名。这样「检查后、发布前被别人放了同名文件」的竞态也不会覆盖用户文件
+      （2026-12-22 审查修复）。
+    ★ 发布遇到瞬时占用（杀软/索引器）与 `atomic_write_text` 一样退避重试；
+      fsync 失败**不吞**（与 `atomic_write_text` 口径一致），交给回滚。
+    """
+    folder = os.path.dirname(prompt_abs)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".prompt-", suffix=".tmp", dir=folder)
+    try:
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        except BaseException:
+            # fdopen 失败时 fd 还没被接管：显式关掉，避免句柄泄漏
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with fh:
+            fh.write(prompt_body)
+            fh.flush()
+            os.fsync(fh.fileno())
+        # 资源检查之后可能有外部改动：先快速确认一次（真正的"不覆盖"由原子发布保证）
+        if os.path.lexists(prompt_abs):
+            raise ValueError("提示词文件已存在：%s" % prompt_rel)
+        last_error = None
+        for attempt in range(1, ATOMIC_WRITE_RETRIES + 1):
+            try:
+                if os.name == "nt":
+                    # Windows：目标已存在时 os.rename 原子失败（FileExistsError / 183）
+                    os.rename(tmp, prompt_abs)
+                    tmp = None
+                else:
+                    try:
+                        os.link(tmp, prompt_abs)
+                    except FileExistsError:
+                        raise
+                    except OSError as link_exc:
+                        # 只有「文件系统不支持硬链接」才回退；其它 OSError（占用/权限/IO）
+                        # 交给外层重试，不能直接 replace（会绕过重试且重新引入覆盖窗口）
+                        unsupported = (errno.EPERM, errno.EOPNOTSUPP, errno.ENOSYS,
+                                       getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+                                       errno.EXDEV)
+                        if link_exc.errno not in unsupported:
+                            raise
+                        # 文件系统不支持硬链接（如 FAT/exFAT）：退回"再查 + replace"（尽力而为）
+                        if os.path.lexists(prompt_abs):
+                            raise FileExistsError(prompt_abs)
+                        os.replace(tmp, prompt_abs)
+                        tmp = None
+                    else:
+                        _remove_quietly(tmp)
+                        tmp = None
+                last_error = None
+                break
+            except FileExistsError:
+                raise ValueError("提示词文件已存在：%s" % prompt_rel)
+            except OSError as exc:
+                last_error = exc
+                if os.path.lexists(prompt_abs):
+                    raise ValueError("提示词文件已存在：%s" % prompt_rel)
+                if attempt < ATOMIC_WRITE_RETRIES:
+                    time.sleep(ATOMIC_WRITE_RETRY_DELAY * attempt)
+        if last_error is not None:
+            raise last_error
+    finally:
+        if tmp and os.path.exists(tmp):
+            _remove_quietly(tmp)
+
+
 def add_course(root, course_id, name, data_dir, language="zh", category="school"):
     """登记一门新课程：校验 → 建目录 → 建提示词 → 原子写 courses.yaml。
 
@@ -784,6 +935,15 @@ def add_course(root, course_id, name, data_dir, language="zh", category="school"
             if os.path.isdir(abs_sub) and os.listdir(abs_sub):
                 raise ValueError("目录已存在且不为空：%s（请换个数据目录名）" % sub)
 
+        # ★ 写入前检查路径各层：data / transcripts / audio / prompts 任何一层被换成
+        #   符号链接或 NTFS Junction 时拒绝（否则会在项目外建目录、写提示词；
+        #   与笔记读写同一口径）。
+        for sub in sub_dirs:
+            if _has_reparse_in_path(root, os.path.join(root, sub)):
+                raise ValueError("目录路径经过符号链接或目录联接，已拒绝：%s" % sub)
+        if _has_reparse_in_path(root, prompt_abs):
+            raise ValueError("提示词路径经过符号链接或目录联接，已拒绝：%s" % prompt_rel)
+
         # ---- 3) 开始写：记录每一步新建了什么，失败时按记录回滚 ----
         created = []
         try:
@@ -802,17 +962,22 @@ def add_course(root, course_id, name, data_dir, language="zh", category="school"
                         break
                     probe = parent
 
-                os.makedirs(abs_sub, exist_ok=True)
-                for level in reversed(new_levels):      # 由外到内
-                    created.append(("dir", level, None))
+                try:
+                    os.makedirs(abs_sub, exist_ok=True)
+                finally:
+                    # ★ 即使 makedirs 中途失败（外层建好、内层失败），也要把**已经建出来的**
+                    #   层记进回滚清单；旧写法只在成功后 append，失败时会留下 data/<课> 空壳。
+                    for level in reversed(new_levels):      # 由外到内
+                        if os.path.isdir(level):
+                            created.append(("dir", level, None))
 
             prompt_body = None
             if os.path.isfile(template_abs):
                 with io.open(template_abs, encoding="utf-8") as fh:
                     prompt_body = fh.read().replace("<在这里填课程名>", name)
-                os.makedirs(os.path.dirname(prompt_abs), exist_ok=True)
-                with io.open(prompt_abs, "w", encoding="utf-8", newline="\n") as fh:
-                    fh.write(prompt_body)
+                # ★ 先写临时文件再原子发布：写到一半失败不会留下半截提示词
+                #   （旧写法失败后重试会被"提示词文件已存在"挡住）
+                _publish_prompt_file(prompt_abs, prompt_rel, prompt_body)
                 created.append(("file", prompt_abs, prompt_body))
 
             # ---- 4) 生成并**验证**新配置，再原子替换 ----
@@ -924,20 +1089,134 @@ def _parse_courses(root):
     return _parse_courses_file(os.path.join(root, "courses.yaml"))
 
 
-def _note_path(root, course, filename):
-    """安全校验并拼出 `data/<course>/notes/<file>.md` 路径（不检查存在）。"""
-    if not isinstance(course, str) or not isinstance(filename, str):
+# ---------------------------------------------------------------------------
+# 路径安全：重解析点（符号链接 / NTFS Junction）+ 笔记名片段校验
+# ---------------------------------------------------------------------------
+# Windows 重解析点里只有 "name surrogate" 位（0x20000000）表示"指向另一个路径"：
+#   symlink 0xA000000C、junction / mount point 0xA0000003 …
+# ★ 不能按 FILE_ATTRIBUTE_REPARSE_POINT(0x400) 一刀切：OneDrive / Cloud Files 的占位
+#   文件与目录（IO_REPARSE_TAG_CLOUD 0x9000001A 等）也带 0x400，但它们不是链接；
+#   项目放在 OneDrive（Files On-Demand 默认开启）时会把整个 data/ 误判成链接、
+#   课程/笔记全部消失（2026-12-22 审查发现）。
+_NAME_SURROGATE_BIT = 0x20000000
+
+# 不能出现在课程目录名 / 笔记文件名里的字符（Windows 非法字符 + 路径分隔符 + 冒号）
+_NOTE_NAME_BAD = set('/\\:*?"<>|')
+
+
+def _is_reparse_point(path):
+    """路径本身是否是符号链接 / NTFS Junction（指向另一个路径的重解析点）。
+
+    ★ Windows 上目录联接（`mklink /J`，普通用户可建）在 `os.path.islink()` 下
+      返回 False，但 `os.path.realpath()` 会跟进去 —— 只查 islink 挡不住。
+    ★ 只认 name-surrogate 位：OneDrive / 云占位符不算链接（见 _NAME_SURROGATE_BIT 注释）。
+      （jobs.py 里有同名实现；两模块各自独立，避免 server → jobs 的导入耦合。）
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    tag = getattr(st, "st_reparse_tag", 0) or 0
+    return bool(tag & _NAME_SURROGATE_BIT) if tag else False
+
+
+def _has_reparse_in_path(root, path):
+    """`root` 之下到 `path`（含 path）的任何一层是重解析点 → True。
+
+    不检查 root 本身（项目根是启动参数，属于信任起点）；检查它下面的
+    data、data/<课程>、notes、目标文件。path 不在 root 下（`..` 逃逸/跨盘）也返回 True。
+    """
+    root_abs = os.path.abspath(str(root))
+    target = os.path.abspath(str(path))
+    try:
+        rel = os.path.relpath(target, root_abs)
+    except ValueError:
+        return True
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return True
+    cur = root_abs
+    for part in rel.split(os.sep):
+        if part in ("", "."):
+            continue
+        cur = os.path.join(cur, part)
+        if _is_reparse_point(cur):
+            return True
+    return False
+
+
+def _validate_note_course(course):
+    """课程目录名校验：必须是纯目录名。
+
+    ★ 旧实现只拦 `/ \\ ..` —— 在 Windows 上 `C:foo` 这种「驱动器相对路径」会让
+      `os.path.join(root, "data", "C:foo", ...)` 直接变成 `C:foo\\...`，脱离项目目录。
+      这里拒绝驱动器前缀、冒号、路径分隔符、Windows 非法字符、控制字符、
+      首尾点/空格与 `.`/`..`。正常中文课程名（如「安全教育」）不受影响。
+    """
+    if not isinstance(course, str):
         raise ValueError("参数无效")
-    if not course or not filename:
+    if not course:
         raise ValueError("缺少参数")
-    # 防目录穿越：只接受纯文件名，且必须是 .md
-    if "/" in filename or "\\" in filename or ".." in filename:
+    if len(course) > 80:
+        raise ValueError("非法课程名")
+    if os.path.splitdrive(course)[0]:
+        raise ValueError("非法课程名")
+    if any(ch in _NOTE_NAME_BAD for ch in course) or any(ord(ch) < 32 or ord(ch) == 127 for ch in course):
+        raise ValueError("非法课程名")
+    if course in (".", "..") or course.startswith(".") or course.endswith(".") or course.endswith(" "):
+        raise ValueError("非法课程名")
+    return course
+
+
+def _validate_note_filename(filename):
+    """笔记文件名校验：纯文件名 + `.md`，拒绝驱动器/分隔符/冒号/控制字符/`..`/隐藏名。"""
+    if not isinstance(filename, str):
+        raise ValueError("参数无效")
+    if not filename:
+        raise ValueError("缺少参数")
+    if len(filename) > 240:
+        raise ValueError("非法文件名")
+    if os.path.splitdrive(filename)[0]:
+        raise ValueError("非法文件名")
+    if any(ch in _NOTE_NAME_BAD for ch in filename) or any(ord(ch) < 32 or ord(ch) == 127 for ch in filename):
+        raise ValueError("非法文件名")
+    if filename.startswith(".") or ".." in filename or filename in (".", ".."):
+        raise ValueError("非法文件名")
+    if os.path.basename(filename) != filename:
         raise ValueError("非法文件名")
     if not filename.endswith(".md"):
         raise ValueError("只支持 .md")
-    if os.sep in course or "/" in course or ".." in course:
-        raise ValueError("非法课程名")
-    return os.path.join(root, "data", course, "notes", filename)
+    return filename
+
+
+def _note_path(root, course, filename):
+    """安全校验并拼出 `data/<course>/notes/<file>.md` 路径（不检查存在）。
+
+    ★ 四道校验缺一不可：
+      1. 课程名 / 文件名都是纯名字（无驱动器、冒号、分隔符、`..`、控制字符、隐藏名）；
+      2. 拼出来的路径（root 之下每一层）都不是符号链接 / NTFS Junction；
+      3. realpath 后仍位于 `<root>/data/<course>/notes` 里
+         （防驱动器相对路径 `C:foo.md`、绝对路径、父目录穿越等 join 后跑出预期目录）；
+      4. 最终返回的仍是原始拼出的路径（绝不接受重定向后的路径）。
+    """
+    if not isinstance(course, str) or not isinstance(filename, str):
+        raise ValueError("参数无效")
+    _validate_note_course(course)
+    _validate_note_filename(filename)
+    root_abs = os.path.abspath(str(root))
+    notes_dir = os.path.join(root_abs, "data", course, "notes")
+    path = os.path.join(notes_dir, filename)
+    if _has_reparse_in_path(root_abs, path):
+        raise ValueError("路径包含符号链接或目录联接，已拒绝")
+    try:
+        inside = (os.path.commonpath([os.path.realpath(notes_dir), os.path.realpath(path)])
+                  == os.path.realpath(notes_dir))
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError("非法路径")
+    return path
 
 
 def read_note(root, course, filename):
@@ -1079,7 +1358,7 @@ def _capture_file(root, path, allowed_base):
                 or os.path.commonpath([os.path.realpath(base), os.path.realpath(absolute)])
                 != os.path.realpath(base)):
             return None
-        if os.path.islink(absolute) or not os.path.isfile(absolute):
+        if _is_reparse_point(absolute) or not os.path.isfile(absolute):
             return None
         stat = os.stat(absolute, follow_symlinks=False)
         return {"path": os.path.relpath(absolute, root).replace(os.sep, "/"),
@@ -1153,7 +1432,11 @@ def _trash_item_dir(root, item_id):
     path = os.path.join(root, ".cache", "trash", "notes", item_id)
     if os.path.commonpath([os.path.abspath(root), os.path.abspath(path)]) != os.path.abspath(root):
         raise ValueError("回收站路径无效")
-    if os.path.islink(path) or os.path.commonpath([os.path.realpath(root), os.path.realpath(path)]) != os.path.realpath(root):
+    # 存储路径的中间层（.cache / .cache/trash / .cache/trash/notes）也不能是符号链接 /
+    # Junction —— 否则移入/恢复会写到别的目录（例如另一门课的 notes）
+    if _has_reparse_in_path(root, path):
+        raise ValueError("回收站路径包含符号链接或目录联接")
+    if _is_reparse_point(path) or os.path.commonpath([os.path.realpath(root), os.path.realpath(path)]) != os.path.realpath(root):
         raise ValueError("回收站目录无效")
     return path
 
@@ -1178,7 +1461,12 @@ def trash_note(root, course, filename):
         raise ValueError("笔记文件名无效")
     source = os.path.join(root, "data", course, "notes", filename)
     _safe_project_path(root, os.path.relpath(source, root).replace(os.sep, "/"))
-    if not os.path.isfile(source) or os.path.islink(source):
+    # 与 read_note / rename 同一口径：课程目录、notes 目录、笔记文件各层都不能是
+    # 符号链接 / Junction（_safe_project_path 只保证"realpath 仍在项目根内"，
+    # 项目内的 junction 会跟着走去别的课程 —— 2026-12-22 审查发现）
+    if _has_reparse_in_path(root, source):
+        raise ValueError("路径包含符号链接或目录联接，已拒绝")
+    if not os.path.isfile(source) or _is_reparse_point(source):
         raise FileNotFoundError(filename)
     with io.open(source, encoding="utf-8") as fh:
         text = fh.read()
@@ -1251,6 +1539,9 @@ def restore_trash_note(root, item_id):
     source = os.path.join(folder, filename)
     target = os.path.join(root, "data", course, "notes", filename)
     _safe_project_path(root, os.path.relpath(target, root).replace(os.sep, "/"))
+    # 与 trash_note / read_note 同口径：目标路径各层不能是符号链接 / Junction
+    if _has_reparse_in_path(root, target):
+        raise ValueError("路径包含符号链接或目录联接，已拒绝")
     if os.path.exists(target):
         raise FileExistsError("原位置已存在同名笔记；请先改名或移走它")
     os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -1336,7 +1627,8 @@ def permanently_delete_trash_note(root, item_id):
         try:
             path = _safe_project_path(root, rel)
             stat = os.stat(path, follow_symlinks=False)
-            if (os.path.islink(path) or stat.st_size != linked.get("size")
+            if (_is_reparse_point(path) or _has_reparse_in_path(root, path)
+                    or stat.st_size != linked.get("size")
                     or getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9)) != linked.get("mtimeNs")):
                 preserved.append(rel)
                 continue
@@ -1459,7 +1751,7 @@ def _remove_uploaded_temp(root, audio_path):
     target = os.path.abspath(str(audio_path or ""))
     try:
         if (os.path.commonpath([upload_root, target]) == upload_root
-                and os.path.isfile(target) and not os.path.islink(target)):
+                and os.path.isfile(target) and not _is_reparse_point(target)):
             os.unlink(target)
     except (OSError, ValueError):
         pass
