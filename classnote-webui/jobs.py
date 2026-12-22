@@ -53,6 +53,7 @@ import re
 import stat
 import subprocess
 import sys
+from portable_paths import source_dir
 import tempfile
 import threading
 import time
@@ -427,7 +428,7 @@ def _import_summarize(root):
     sys.modules 里可能缓存着另一个路径的 summarize，这里按 __file__ 校验，
     对不上就卸载后重新导入。
     """
-    src_dir = os.path.join(root, "src")
+    src_dir = source_dir(root)
     summarize_py = os.path.join(src_dir, "summarize.py")
     if not os.path.isfile(summarize_py):
         raise ValueError("项目根下没有 src/summarize.py：%s" % root)
@@ -841,6 +842,8 @@ def clean_hallucinations(txt_path, srt_path=None, json_path=None):
 
 def _python_exe(root):
     """挑子进程用的 Python：优先项目自己的 .venv（transcribe 需要 CUDA 依赖）。"""
+    if os.environ.get("CLASSNOTE_CODE_ROOT"):
+        return sys.executable
     venv_python = os.path.join(root, ".venv", "Scripts", "python.exe")
     if os.path.isfile(venv_python):
         return venv_python
@@ -1509,7 +1512,7 @@ def _run_job(record):
     root = record["_root"]
     log_abs = record["_logAbs"]
     python_exe = _python_exe(root)
-    src_dir = os.path.join(root, "src")
+    src_dir = source_dir(root)
 
     txt_path = record["_txtPath"]
     srt_path = record["_srtPath"]

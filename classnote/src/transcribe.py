@@ -39,7 +39,8 @@ from ffmpeg_util import find_ffmpeg   # noqa: E402
 
 from faster_whisper import WhisperModel  # noqa: E402
 
-PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROJECT = os.path.abspath(os.environ.get("CLASSNOTE_DATA_ROOT") or
+                          os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_MODEL = os.path.join(PROJECT, "models", "faster-whisper-large-v3")
 
 

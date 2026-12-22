@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import threading
+from portable_paths import source_dir
 
 _lock = threading.RLock()
 _tasks = {}
@@ -44,7 +45,7 @@ def start(root, model, jobs, path_is_safe):
         raise ValueError('不支持的模型')
     root = os.path.abspath(root)
     target = os.path.join(root, 'models', 'faster-whisper-' + model)
-    script = os.path.join(root, 'src', 'download_model.py')
+    script = os.path.join(source_dir(root), 'download_model.py')
     if not path_is_safe(root, target):
         raise ValueError('模型目录包含符号链接或目录联接')
     if os.path.isdir(target):
@@ -67,7 +68,8 @@ def start(root, model, jobs, path_is_safe):
         required = max(0, catalog[model]['minBytes'] - _size(target)) + 512 * 1024**2
         if free < required:
             raise ValueError('磁盘空间不足，请释放空间后重试')
-        python = os.path.join(root, '.venv', 'Scripts', 'python.exe')
+        python = (sys.executable if os.environ.get('CLASSNOTE_CODE_ROOT') else
+                  os.path.join(root, '.venv', 'Scripts', 'python.exe'))
         if not os.path.isfile(python):
             python = sys.executable
         proc = subprocess.Popen([python, script, '--model', model, '--out', target],

@@ -327,7 +327,7 @@ def load_dotenv(path):
 def find_project_root():
     """从本脚本位置推断项目根目录（src 的上一级）。"""
     here = os.path.dirname(os.path.abspath(__file__))
-    return os.path.dirname(here)
+    return os.path.abspath(os.environ.get("CLASSNOTE_DATA_ROOT") or os.path.dirname(here))
 
 
 def resolve_setting(cli_value, env_key, dotenv, default, project_value=None):

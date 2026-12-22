@@ -75,6 +75,7 @@ import urllib.request
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from portable_paths import source_dir
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -99,6 +100,10 @@ def _looks_like_project_root(path):
     """
     if not os.path.isdir(path):
         return False
+    if (os.environ.get("CLASSNOTE_CODE_ROOT")
+            and os.path.isfile(os.path.join(path, ".classnote-portable-root"))
+            and os.path.isfile(os.path.join(source_dir(path), "summarize.py"))):
+        return True
     markers = (
         os.path.join("src", "summarize.py"),        # 核心流水线
         os.path.join("src", "transcribe.py"),
@@ -490,7 +495,7 @@ def load_course_index(root):
     if not os.path.isfile(yaml_path):
         return index
     try:
-        sys.path.insert(0, os.path.join(root, "src"))
+        sys.path.insert(0, source_dir(root))
         import summarize as _s          # noqa: PLC0415
         _defaults, courses = _s.parse_courses_yaml(yaml_path)
         for c in courses:
@@ -2605,9 +2610,8 @@ def _install_log():
     优先写 `webui/logs/last-run.log`（项目目录，任何环境下都可写）；
     写不进去再退回 `%APPDATA%\\classnote\\last-run.log`。
     """
-    candidates = [
-        os.path.join(HERE, "logs", "last-run.log"),
-    ]
+    candidates = [os.path.join(os.environ.get("CLASSNOTE_DATA_ROOT") or HERE,
+                               "logs", "last-run.log")]
     if os.environ.get("APPDATA"):
         candidates.append(os.path.join(os.environ["APPDATA"], "classnote", "last-run.log"))
 
