@@ -95,8 +95,13 @@ def download_model_size(model, dest_dir):
     except Exception as exc:  # noqa: BLE001
         log("download incomplete (%s); rerun this command to resume" % type(exc).__name__)
         return 1
+    # Older Whisper repositories (e.g. tiny) omit the preprocessor file.
+    # faster-whisper uses its default feature extractor when it is absent.
+    required = MODEL_FILES[:3]
+    if model in ("large-v3", "large-v3-turbo"):
+        required = required + ["preprocessor_config.json"]
     if not all(os.path.isfile(os.path.join(target, name))
-               for name in MODEL_FILES[:4]):
+               for name in required):
         log("download incomplete: required model files are missing")
         return 1
     if not any(os.path.isfile(os.path.join(target, name))

@@ -144,8 +144,7 @@ WHISPER_MODEL_CATALOG = (
     {"id": "large-v3", "label": "Large-v3 · 最高精度", "minBytes": 2800 * 1024 * 1024,
      "diskEstimate": "约 3.1 GB", "resource": "很高", "quality": "最高"},
 )
-_MODEL_REQUIRED_FILES = ("config.json", "model.bin", "tokenizer.json",
-                         "preprocessor_config.json")
+_MODEL_REQUIRED_FILES = ("config.json", "model.bin", "tokenizer.json")
 _GPU_CACHE = {"checkedAt": 0, "value": {"available": False}}
 _GPU_CACHE_LOCK = threading.Lock()
 
@@ -506,6 +505,9 @@ def _model_complete(path, model_id=None):
     try:
         if not all(os.path.isfile(os.path.join(path, name))
                    for name in _MODEL_REQUIRED_FILES):
+            return False
+        if model_id in ("large-v3", "large-v3-turbo") and not os.path.isfile(
+                os.path.join(path, "preprocessor_config.json")):
             return False
         if not any(os.path.isfile(os.path.join(path, name))
                    for name in ("vocabulary.json", "vocabulary.txt")):

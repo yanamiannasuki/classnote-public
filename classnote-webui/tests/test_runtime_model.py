@@ -4,7 +4,7 @@
 覆盖范围（对应「功能实施记录 · 模块 4」）
 ----------------------------------------
 1. 模型完整性判据 `_model_complete`：`config.json` / `model.bin` /
-   `tokenizer.json` / `preprocessor_config.json` 缺一不可，`vocabulary.json`
+   `tokenizer.json` 缺一不可，`vocabulary.json`
    与 `vocabulary.txt` 至少有一个；文件齐全后 `model.bin` 还要达到
    `WHISPER_MODEL_CATALOG` 里该模型的 `minBytes` 门槛。
 2. 任务预检 `_validate_task_model`：未下载的模型必须**同步**抛 ValueError，
@@ -270,7 +270,6 @@ def _catalog_ids():
     "config.json",
     "model.bin",
     "tokenizer.json",
-    "preprocessor_config.json",
     "vocabulary",              # vocabulary.json / vocabulary.txt 都没有
 ])
 def test_model_complete_false_when_any_required_file_missing(
@@ -723,13 +722,11 @@ def test_download_model_thresholds_and_files_match_jobs():
         assert download_mod.MODEL_MIN_BYTES[model_id] == spec["minBytes"], \
             "模型 %s 的门槛在两处不一致" % model_id
 
-    # download_model_size 用 MODEL_FILES[:4] 判必需文件、[4:] 判词表
-    assert list(download_mod.MODEL_FILES[:4]) == list(
+    # 旧模型可缺少预处理配置，v3 模型需要它。
+    assert list(download_mod.MODEL_FILES[:3]) == list(
         jobs._MODEL_REQUIRED_FILES)
-    assert set(download_mod.MODEL_FILES[4:]) == {"vocabulary.json",
-                                                 "vocabulary.txt"}
     assert set(download_mod.MODEL_FILES) == set(
-        jobs._MODEL_REQUIRED_FILES) | {"vocabulary.json", "vocabulary.txt"}
+        jobs._MODEL_REQUIRED_FILES) | {"preprocessor_config.json", "vocabulary.json", "vocabulary.txt"}
 
 
 def test_model_path_directory_convention(project):
@@ -774,6 +771,15 @@ def test_download_model_size_reports_incomplete_download(fake_huggingface,
     assert returncode == 1
     output = capsys.readouterr().out
     assert "required model files are missing" in output, output
+
+
+def test_tiny_without_preprocessor_is_usable(fake_huggingface, project, small_catalog):
+    # The upstream tiny repository contains vocabulary.txt and no preprocessor file.
+    fake_huggingface["files"] = ["config.json", "model.bin", "tokenizer.json", "vocabulary.txt"]
+    target = Path(project) / "models" / "faster-whisper-tiny"
+    assert download_mod.download_model_size("tiny", str(target)) == 0
+    assert jobs._model_complete(target, "tiny")
+    assert not jobs._model_complete(target, "large-v3")
 
 
 def test_download_model_size_reports_undersized_weights(fake_huggingface,
