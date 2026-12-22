@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 from portable_paths import source_dir
 
 _lock = threading.RLock()
@@ -29,7 +30,7 @@ def _refresh(task):
                          'done' if proc.returncode == 0 else 'failed')
         task['message'] = ('下载完成' if task['state'] == 'done' else
                            '已取消，可重试续传' if task['state'] == 'cancelled' else
-                           '下载失败，请检查网络、磁盘和 Python 依赖后重试')
+                           '下载失败，请查看 ' + task.get('logFile', '下载日志') + ' 后重试')
     return {k: v for k, v in task.items() if not k.startswith('_')} | {
         'bytes': _size(task['_path'])}
 
@@ -72,11 +73,19 @@ def start(root, model, jobs, path_is_safe):
                   os.path.join(root, '.venv', 'Scripts', 'python.exe'))
         if not os.path.isfile(python):
             python = sys.executable
-        proc = subprocess.Popen([python, script, '--model', model, '--out', target],
-                                cwd=root, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        log_dir = os.path.join(root, '.cache', 'model-downloads')
+        log_rel = os.path.join('.cache', 'model-downloads', model + '-' + uuid.uuid4().hex + '.log')
+        log_path = os.path.join(root, log_rel)
+        if not path_is_safe(root, log_path):
+            raise ValueError('下载日志目录包含链接')
+        os.makedirs(log_dir, exist_ok=True)
+        with open(log_path, 'xb') as log:
+            proc = subprocess.Popen([python, '-u', script, '--model', model, '--out', target],
+                                    cwd=root, stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=subprocess.STDOUT,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         task = {'model': model, 'state': 'downloading', 'message': '正在下载，可稍后刷新查看',
+                'logFile': log_rel,
                 'totalBytes': catalog[model]['minBytes'],
                 '_process': proc, '_path': target, '_cancelled': False}
         _tasks[model] = task
