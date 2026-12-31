@@ -878,10 +878,13 @@
     margin-left:auto;white-space:nowrap;
   }
   .model-download-row .go:hover{background:var(--surface);color:var(--ink);}
-  .model-download-row .go.recommend-go{
-    background:var(--ink);color:var(--paper);width:100%;margin:0;
+  #modelDownloads .go.recommend-go{
+    display:inline-flex;align-items:center;justify-content:center;
+    background:var(--ink);color:var(--paper);border:1px solid var(--ink);
+    border-radius:var(--radius-sm,4px);padding:8px 12px;font-weight:600;
+    width:100%;margin:0 0 8px;text-align:center;min-height:36px;
   }
-  .model-download-row .go.recommend-go:hover{background:#2E3033;color:#fff;}
+  #modelDownloads .go.recommend-go:hover{background:#2E3033;color:#fff;}
   #modelDownloads .model-download-row{display:grid;gap:4px;padding:9px 0;}
   #modelDownloads .model-head{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0;}
   #modelDownloads .model-head strong{font-weight:600;overflow-wrap:anywhere;}
@@ -2614,7 +2617,7 @@ document.addEventListener('keydown', e => {
       return;
     }
     if(!state.courses.length){
-      $('doc').innerHTML = '<p class="empty"><h3>还没有笔记</h3>把课堂录音丢进 inbox/，或者手工跑一次转写，笔记会出现在这里。</p>';
+      $('doc').innerHTML = '<div class="empty"><h3>还没有笔记</h3>把课堂录音丢进 inbox/，或者手工跑一次转写，笔记会出现在这里。</div>';
       return;
     }
 
