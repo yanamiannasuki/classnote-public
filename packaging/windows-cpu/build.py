@@ -14,6 +14,15 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 NOTICES = HERE / "third-party-notices"
+ROOT_PROGRAM_FILES = (
+    "bootstrap.py",
+    "启动 Classnote.vbs",
+    "创建桌面快捷方式.vbs",
+    "LICENSE",
+    "使用说明.md",
+    "第三方组件说明.md",
+    "第三方依赖.lock",
+)
 INPUTS = {
     "python-3.14.7-embed-amd64.zip": "d297e5ff019966817ad8502465176139f2d3d840fa4ed84b13bed399a6ab1f15",
     "ffmpeg-9.0.2-essentials_build.zip": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
@@ -123,10 +132,23 @@ def build(cache, output):
                     with path.open("rb") as stream:
                         digest = hashlib.file_digest(stream, "sha256").hexdigest()
                     manifest.append({"path": path.relative_to(stage).as_posix(), "sha256": digest})
+        # Root-level generated program files are also removable program files.
+        # The three self-deleting uninstall files (卸载辅助.vbs, uninstall.ps1,
+        # uninstall-manifest.json) are deliberately kept out of this manifest.
+        for name in ROOT_PROGRAM_FILES:
+            path = stage / name
+            if not path.is_file():
+                raise FileNotFoundError("Missing root program file: " + name)
+            with path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            manifest.append({"path": name, "sha256": digest})
+        manifest.sort(key=lambda item: item["path"])
         if not any(item["path"].startswith("runtime/third-party-notices/") for item in manifest):
             raise RuntimeError("Third-party notices were not included in the manifest")
         if any(item["path"].endswith("ctranslate2/cudnn64_9.dll") for item in manifest):
             raise RuntimeError("NVIDIA cuDNN binary was not excluded from the manifest")
+        if not all(any(item["path"] == name for item in manifest) for name in ROOT_PROGRAM_FILES):
+            raise RuntimeError("Root program files were not included in the manifest")
         (stage / "uninstall-manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
         stage.rename(output)

@@ -9,6 +9,25 @@
 <title>classnote</title>
 <style>
   #portableTour[hidden], #portableTools[hidden]{display:none!important}
+  #stopPortableTop[hidden]{display:none!important}
+  #stopPortableTop{
+    position:fixed;
+    top:14px;
+    right:18px;
+    z-index:900;
+    font-family:var(--sans);
+    font-size:13px;
+    font-weight:600;
+    padding:7px 12px;
+    border:1px solid #B42318;
+    border-radius:3px;
+    background:#FDECEC;
+    color:#7F1D1D;
+    text-align:center;
+    box-shadow:0 2px 8px rgba(0,0,0,.08);
+  }
+  #stopPortableTop:hover{background:#B42318;color:#fff;}
+  #stopPortableTop:disabled{opacity:.5;cursor:default;}
   #portableTour{position:fixed;inset:0;z-index:10000;overflow:hidden}
   #tourSpot{position:fixed;pointer-events:none;border:2px solid #e5b63b;border-radius:5px;
     box-shadow:0 0 0 9999px rgba(15,20,25,.67)}
@@ -327,6 +346,38 @@
     color:var(--paper);
   }
   .process .go:disabled{opacity:.4;cursor:default;}
+  .process .new-course-inline{
+    font:inherit;
+    font-size:13px;
+    padding:7px 10px;
+    border:1px solid var(--rule);
+    background:#fff;
+    color:var(--ink-2);
+    cursor:pointer;
+    white-space:nowrap;
+  }
+  .process .new-course-inline:hover{border-color:var(--ink);color:var(--ink);}
+  dialog.nc-dialog{
+    border:1px solid var(--rule);
+    padding:0;
+    background:var(--paper);
+    color:var(--ink);
+    width:min(380px, calc(100vw - 32px));
+  }
+  dialog.nc-dialog::backdrop{background:rgba(0,0,0,.35);}
+  .nc-dialog-body{padding:16px 18px;}
+  .nc-dialog-body h3{margin:0 0 10px;font-size:15px;}
+  .nc-dialog-body .nc-form{margin-top:0;}
+  .nc-dialog .dialog-actions{display:flex;gap:8px;margin-top:10px;}
+  .nc-dialog .dialog-actions .go{flex:1;margin-top:0;}
+  .nc-dialog .dialog-actions .cancel{
+    font:inherit;
+    font-size:13px;
+    padding:8px 12px;
+    border:1px solid var(--rule);
+    background:#fff;
+    color:var(--ink-2);
+  }
   .process-note{
     margin:10px 0 0;
     font-size:12.5px;
@@ -422,6 +473,18 @@
   .newcourse .process-note{font-size:11.5px;line-height:1.55;margin-top:8px;}
   .api-setting-note{font-size:11.5px;color:var(--ink-3);line-height:1.55;margin:8px 0;}
   .api-setting-status{font-size:12px;color:var(--ink-2);line-height:1.5;}
+  .api-test-status{
+    margin:6px 0 0;
+    padding:6px 8px;
+    border-left:3px solid var(--rule);
+    background:#F4F4EF;
+    font-size:12px;
+    line-height:1.5;
+    color:var(--ink-2);
+  }
+  .api-test-status.ok{background:#ECF7EE;border-left-color:#1F7A3D;color:#14532D;font-weight:600;}
+  .api-test-status.warn{background:#FFF6E0;border-left-color:#C98A00;color:#7A4D00;font-weight:600;}
+  .api-test-status.err{background:#FDECEC;border-left-color:#B42318;color:#7F1D1D;font-weight:600;}
 
   /* ---------- 讲次刻度尺（唯一"大胆"的地方） ---------- */
   .rail{
@@ -640,6 +703,7 @@
     .head h1,.view-head h1{font-size:22px;}
     .body{font-size:16px;line-height:1.85;}
     .rail{position:static;}
+    #stopPortableTop{top:10px;right:10px;}
   }
   @media (prefers-reduced-motion:reduce){
     *{transition:none !important;animation:none !important;}
@@ -649,6 +713,7 @@
 </style>
 </head>
 <body data-view="course">
+<button type="button" id="stopPortableTop" class="stop-portable-top" hidden>停止本地服务</button>
 <div class="app">
   <aside class="side">
     <p class="wordmark">classnote</p>
@@ -692,10 +757,10 @@
         <button class="go" id="saveApiKeyBtn" type="button">加密保存</button>
         <button class="go" id="testApiBtn" type="button">测试连接</button>
         <button class="go" id="deleteApiKeyBtn" type="button">删除本机保存的 Key</button>
+        <p class="api-test-status" id="apiTestStatus" role="status" aria-live="polite"></p>
       </div>
       <p class="api-setting-note">Key 使用 Windows 当前用户 DPAPI 加密，保存在用户目录，不写入项目、任务日志或 Git。连接测试只读取模型列表，检查认证及当前模型是否可用，不发送音频/转写内容，也不会创建总结请求。</p>
       <p class="api-setting-status" id="apiKeyStatus">正在读取 API 设置…</p>
-      <p class="api-setting-status" id="apiTestStatus"></p>
     </details>
 
     <details class="newcourse" id="runtimeBox">
@@ -740,6 +805,7 @@
                  placeholder="D:\...\示例课程2.m4a   或直接拖文件进来">
           <label for="courseSel">课程</label>
           <select id="courseSel"></select>
+          <button type="button" class="new-course-inline" id="processNewCourseBtn">+ 新建课程</button>
           <label for="langSel">语言</label>
           <select id="langSel">
             <option value="">跟随课程</option>
@@ -754,11 +820,42 @@
         </div>
         <p class="process-note" id="processNote">
           直接粘贴路径不会复制文件；拖进来则会先存到 <code>.cache/uploads/</code>。
-          处理过程会跑 GPU 转写和一次 API 整理，费用约 ¥0.1。
+          <span id="processDeviceNote">处理过程会跑本地转写和一次 API 整理，费用约 ¥0.1。</span>
         </p>
         <div class="drop" id="dropZone">把音频文件拖到这里</div>
         <div class="jobbox" id="jobBox" hidden></div>
       </div>
+      <dialog class="nc-dialog" id="processNewCourseDialog" aria-labelledby="processNewCourseTitle">
+        <div class="nc-dialog-body">
+          <h3 id="processNewCourseTitle">新建课程</h3>
+          <div class="nc-form">
+            <label for="pcId">id（小写英文）</label>
+            <input id="pcId" type="text" spellcheck="false" placeholder="safety-education">
+            <label for="pcName">显示名</label>
+            <input id="pcName" type="text" placeholder="示例课程">
+            <label for="pcDir">目录名（留空跟随显示名）</label>
+            <input id="pcDir" type="text" placeholder="示例课程">
+            <label for="pcLang">语言</label>
+            <select id="pcLang">
+              <option value="zh">中文 zh</option>
+              <option value="auto">自动 auto（含英文）</option>
+              <option value="en">英文 en</option>
+            </select>
+            <label for="pcCategory">分类</label>
+            <select id="pcCategory">
+              <option value="school">校内 school</option>
+              <option value="outside">校外 outside</option>
+            </select>
+            <div class="dialog-actions">
+              <button class="go" id="processNewCourseCreate" type="button">创建课程</button>
+              <button type="button" class="cancel" id="processNewCourseCancel">取消</button>
+            </div>
+          </div>
+          <p class="process-note" id="processNewCourseNote">
+            会建目录、复制提示词模板、在 <code>courses.yaml</code> 登记。已存在的 id 会被拒绝。
+          </p>
+        </div>
+      </dialog>
     </section>
 
     <section class="view" id="view-standalone" hidden>
@@ -1617,6 +1714,7 @@ async function refreshRuntime(){
     const r=await fetch('/api/runtime'); const d=await r.json();
     if(!r.ok || d.error) throw new Error(d.error||'状态读取失败');
     state.runtime=d;
+    updateProcessNote();
     if(d.portable) initPortableTools();
     const gpu=d.gpu&&d.gpu.available?d.gpu.name+'（显存 '+formatBytes(d.gpu.memoryFreeBytes)+' 可用）':'未检测到 NVIDIA GPU，建议 CPU 模式';
     $('runtimeStatus').textContent='内存 '+formatBytes(d.systemMemoryBytes)+' · CPU 逻辑核心 '+(d.cpuLogicalCount||'未知')+' · 配置设备 '+(d.configuredDevice||'未知')+' · '+gpu+' · 项目磁盘可用 '+formatBytes(d.diskFreeBytes)+(d.diskLow?'（空间偏少）':'');
@@ -1626,6 +1724,18 @@ async function refreshRuntime(){
     renderModelDownloads();
     fillModelSelect('standaloneModel',d,true); fillModelSelect('courseModel',d,false);
   }catch(e){$('runtimeStatus').textContent='运行状态检查失败：'+e.message;}
+}
+
+function processDeviceLabel(){
+  const device=state.runtime && state.runtime.configuredDevice;
+  if(device==='cpu') return '本地 CPU 转写';
+  if(device==='cuda' || device==='gpu') return '本地 GPU 转写';
+  return '本地转写';
+}
+
+function updateProcessNote(){
+  const el=$('processDeviceNote'); if(!el) return;
+  el.textContent='处理过程会跑 '+processDeviceLabel()+' 和一次 API 整理，费用约 ¥0.1。';
 }
 
 let portableInitialized=false, tourIndex=0, tourTarget=null;
@@ -1662,6 +1772,9 @@ function closeTour(){
 function initPortableTools(){
   if(portableInitialized) return;
   portableInitialized=true; $('portableTools').hidden=false;
+  $('stopPortableTop').hidden=false;
+  $('stopPortableTop').onclick=stopLocalService;
+  $('stopPortable').onclick=stopLocalService;
   $('openTour').onclick=openTour;
   $('tourBack').onclick=()=>{if(tourIndex>0){tourIndex--; showTourStep();}};
   $('tourNext').onclick=()=>{if(tourIndex===tourSteps.length-1) closeTour(); else{tourIndex++; showTourStep();}};
@@ -1692,27 +1805,41 @@ function initPortableTools(){
     }catch(e){$('portableStatus').textContent='导出失败：'+e.message;}
     finally{button.disabled=false;}
   };
-  $('stopPortable').onclick=async()=>{
-    if(!confirm('停止 Classnote 本地服务？')) return;
-    try{
-      const r=await fetch('/api/portable/stop',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
-      const d=await r.json(); if(!r.ok) throw new Error(d.error||'停止失败');
-      $('portableStatus').textContent='服务已停止，可以关闭此页面。';
-    }catch(e){$('portableStatus').textContent=e.message;}
-  };
   let seen=false; try{seen=!!localStorage.getItem('classnote-portable-tour-v1');}catch(e){}
   if(!seen) openTour();
 }
 
+async function stopLocalService(){
+  if(!confirm('确定要停止本地服务吗？若有进行中的转写/整理任务将被中断；停止后可从桌面快捷方式或启动脚本重新打开。')) return;
+  const top=$('stopPortableTop'), side=$('stopPortable');
+  if(top) top.disabled=true;
+  if(side) side.disabled=true;
+  try{
+    const r=await fetch('/api/portable/stop',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
+    const d=await r.json(); if(!r.ok) throw new Error(d.error||'停止失败');
+    $('portableStatus').textContent='服务已停止，可以关闭此页面。';
+  }catch(e){
+    $('portableStatus').textContent=e.message;
+    if(top) top.disabled=false;
+    if(side) side.disabled=false;
+  }
+}
+
+function setApiTestStatus(text, kind){
+  const el=$('apiTestStatus'); if(!el) return;
+  el.textContent=text;
+  el.className='api-test-status' + (kind ? ' '+kind : '');
+}
+
 async function saveApiKey(){
   const input=$('apiKeyInput'); const value=input.value.trim();
-  if(!value){$('apiTestStatus').textContent='请先粘贴 API Key。';return;}
-  $('saveApiKeyBtn').disabled=true; $('apiTestStatus').textContent='正在加密保存…';
+  if(!value){setApiTestStatus('请先粘贴 API Key。','warn');return;}
+  $('saveApiKeyBtn').disabled=true; setApiTestStatus('正在加密保存…');
   try{
     const r=await fetch('/api/settings/api-key',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify({apiKey:value})});
     const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'保存失败');
-    input.value=''; $('apiTestStatus').textContent='已加密保存。'; await refreshApiSettings();
-  }catch(e){$('apiTestStatus').textContent='保存失败：'+e.message;}
+    input.value=''; setApiTestStatus('已加密保存。','ok'); await refreshApiSettings();
+  }catch(e){setApiTestStatus('保存失败：'+e.message,'err');}
   finally{$('saveApiKeyBtn').disabled=false;}
 }
 
@@ -1721,19 +1848,21 @@ async function deleteApiKey(){
   try{
     const r=await fetch('/api/settings/api-key/delete',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
     const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'删除失败');
-    $('apiTestStatus').textContent=d.deleted?'本机保存的 Key 已删除。':'本机没有保存的 Key。'; await refreshApiSettings();
-  }catch(e){$('apiTestStatus').textContent='删除失败：'+e.message;}
+    setApiTestStatus(d.deleted?'本机保存的 Key 已删除。':'本机没有保存的 Key。'); await refreshApiSettings();
+  }catch(e){setApiTestStatus('删除失败：'+e.message,'err');}
 }
 
 async function testApiConnection(){
-  const btn=$('testApiBtn'); btn.disabled=true; $('apiTestStatus').textContent='正在读取 DeepSeek 模型列表（不发送文本）…';
+  const btn=$('testApiBtn'); btn.disabled=true; setApiTestStatus('正在读取 DeepSeek 模型列表（不发送文本）…');
   try{
     const r=await fetch('/api/settings/test-connection',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
     const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'连接测试失败');
-    $('apiTestStatus').textContent=d.modelAvailable
-      ?'认证通过，模型 '+d.model+' 可用。可用模型：'+d.availableModels.join('、')
-      :'认证通过，但配置模型 '+d.model+' 不在可用列表中。可用模型：'+d.availableModels.join('、');
-  }catch(e){$('apiTestStatus').textContent='连接测试失败：'+e.message;}
+    if(d.modelAvailable===true){
+      setApiTestStatus('认证通过，模型 '+d.model+' 可用。可用模型：'+d.availableModels.join('、'),'ok');
+    }else{
+      setApiTestStatus('认证通过，但配置模型 '+d.model+' 不在可用列表中。可用模型：'+d.availableModels.join('、'),'warn');
+    }
+  }catch(e){setApiTestStatus('连接测试失败：'+e.message,'err');}
   finally{btn.disabled=false;}
 }
 
@@ -2087,6 +2216,49 @@ async function createCourse(){
   }
 }
 
+function openProcessNewCourse(){
+  const dialog=$('processNewCourseDialog'); if(!dialog) return;
+  $('pcId').value=''; $('pcName').value=''; $('pcDir').value='';
+  $('pcLang').value='zh'; $('pcCategory').value='school';
+  $('processNewCourseNote').textContent='会建目录、复制提示词模板、在 courses.yaml 登记。已存在的 id 会被拒绝。';
+  if(dialog.showModal) dialog.showModal(); else dialog.setAttribute('open','');
+  $('pcId').focus();
+}
+
+function closeProcessNewCourse(){
+  const dialog=$('processNewCourseDialog');
+  if(dialog && dialog.open) dialog.close();
+}
+
+async function createCourseFromProcess(){
+  const id=$('pcId').value.trim();
+  const name=$('pcName').value.trim();
+  const dataDir=$('pcDir').value.trim();
+  const lang=$('pcLang').value;
+  const category=$('pcCategory').value;
+  const note=$('processNewCourseNote');
+  const btn=$('processNewCourseCreate');
+  if(!id || !name){ note.textContent='id 和课程名都要填'; return; }
+  btn.disabled=true;
+  try{
+    const r=await fetch('/api/courses',{
+      method:'POST',
+      headers:authHeaders({'Content-Type':'application/json'}),
+      body:JSON.stringify({id:id, name:name, dataDir:dataDir || name, language:lang, category:category})
+    });
+    const d=await r.json();
+    if(!r.ok || d.error) throw new Error(d.error || '创建课程失败');
+    closeProcessNewCourse();
+    await refreshCourses();
+    fillCourseSelect();
+    $('courseSel').value=d.id;
+  }catch(e){
+    note.textContent='创建失败：'+e.message;
+  }finally{
+    btn.disabled=false;
+  }
+}
+
 function wireProcess(){
   $('saveApiKeyBtn').addEventListener('click', saveApiKey);
   $('deleteApiKeyBtn').addEventListener('click', deleteApiKey);
@@ -2100,6 +2272,12 @@ function wireProcess(){
   document.querySelectorAll('[data-go-course]').forEach(b => b.addEventListener('click', goCourse));
   $('startBtn').addEventListener('click', startProcess);
   $('newCourseBtn').addEventListener('click', createCourse);
+  $('processNewCourseBtn').addEventListener('click', openProcessNewCourse);
+  $('processNewCourseCreate').addEventListener('click', createCourseFromProcess);
+  $('processNewCourseCancel').addEventListener('click', closeProcessNewCourse);
+  $('processNewCourseDialog').addEventListener('click', e => {
+    if(e.target === $('processNewCourseDialog')) closeProcessNewCourse();
+  });
   $('audioPath').addEventListener('keydown', e => {
     if(e.key === 'Enter'){ e.preventDefault(); startProcess(); }
   });

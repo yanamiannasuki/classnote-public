@@ -2200,6 +2200,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error("请填音频路径")
                 if not course_id:
                     return self._error("请选课程")
+                key, _source = _get_api_key(self.root)
+                if not key:
+                    return self._error(
+                        "尚未配置 DeepSeek API Key，请先在左侧「AI 与 API 设置」中保存后再开始处理",
+                        400)
                 try:
                     job_id = _jobs().submit(self.root, audio, course_id,
                                             language=language, model=model)
@@ -2214,11 +2219,20 @@ class Handler(BaseHTTPRequestHandler):
                 audio = (payload.get("path") or "").strip().strip('"')
                 if not audio:
                     return self._error("请先选择或上传录音")
+                ai_summary = bool(payload.get("aiSummary", False))
+                if ai_summary:
+                    key, _source = _get_api_key(self.root)
+                    if not key:
+                        _remove_uploaded_temp(self.root, audio)
+                        return self._error(
+                            "尚未配置 DeepSeek API Key，请先在左侧「AI 与 API 设置」中保存后再开始处理"
+                            "（或关闭「AI 总结」后仅转写）",
+                            400)
                 try:
                     job_id = _jobs().submit_standalone(
                         self.root, audio,
                         language=payload.get("language") or "auto",
-                        ai_summary=bool(payload.get("aiSummary", False)),
+                        ai_summary=ai_summary,
                         model=payload.get("model") or None)
                 except _jobs().JobQueueFull as exc:
                     _remove_uploaded_temp(self.root, audio)
