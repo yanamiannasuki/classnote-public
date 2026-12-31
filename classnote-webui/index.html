@@ -28,6 +28,13 @@
   }
   #stopPortableTop:hover{background:#B42318;color:#fff;}
   #stopPortableTop:disabled{opacity:.5;cursor:default;}
+  #serviceStoppedView[hidden]{display:none!important}
+  #serviceStoppedView{position:fixed;inset:0;z-index:10001;background:#FAFAF7;
+    display:flex;align-items:center;justify-content:center;padding:24px}
+  #serviceStoppedView .stopped-card{max-width:520px;background:#fff;border:1px solid #ddd;
+    border-radius:8px;padding:32px;box-shadow:0 8px 32px rgba(0,0,0,.08);text-align:center}
+  #serviceStoppedView h1{margin:0 0 14px;font-size:22px;color:#17181a}
+  #serviceStoppedView p{margin:0;line-height:1.7;font-size:14px;color:#555}
   #portableTour{position:fixed;inset:0;z-index:10000;overflow:hidden}
   #tourSpot{position:fixed;pointer-events:none;border:2px solid #e5b63b;border-radius:5px;
     box-shadow:0 0 0 9999px rgba(15,20,25,.67)}
@@ -713,6 +720,12 @@
 </style>
 </head>
 <body data-view="course">
+<div id="serviceStoppedView" hidden>
+  <div class="stopped-card">
+    <h1>Classnote 本地服务已停止</h1>
+    <p>服务已停止，可以安全关闭此页面；如需再次使用，请通过桌面快捷方式或启动脚本重新打开。如果浏览器未自动关闭，请直接关闭此标签页。</p>
+  </div>
+</div>
 <button type="button" id="stopPortableTop" class="stop-portable-top" hidden>停止本地服务</button>
 <div class="app">
   <aside class="side">
@@ -1818,11 +1831,22 @@ async function stopLocalService(){
     const r=await fetch('/api/portable/stop',{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
     const d=await r.json(); if(!r.ok) throw new Error(d.error||'停止失败');
     $('portableStatus').textContent='服务已停止，可以关闭此页面。';
+    showServiceStoppedView();
   }catch(e){
     $('portableStatus').textContent=e.message;
     if(top) top.disabled=false;
     if(side) side.disabled=false;
   }
+}
+
+function showServiceStoppedView(){
+  const view=$('serviceStoppedView');
+  if(view) view.hidden=false;
+  const top=$('stopPortableTop'), side=$('stopPortable');
+  if(top) top.hidden=true;
+  if(side) side.disabled=true;
+  // 浏览器可能拦截非脚本打开标签页的 window.close()，已停止视图保证有明确提示。
+  setTimeout(()=>{try{window.close();}catch(e){}},80);
 }
 
 function setApiTestStatus(text, kind){
@@ -1952,6 +1976,8 @@ async function startProcess(){
     const payload = {path:p, courseId:cid};
     if(lang) payload.language = lang;
     if($('courseModel').value) payload.model = $('courseModel').value;
+    $('jobBox').hidden = false;
+    $('jobBox').innerHTML = '<p>正在校验 API Key 与连接…</p>';
     const r = await fetch('/api/process', {
       method:'POST',
       headers: authHeaders({'Content-Type':'application/json'}),
@@ -2009,7 +2035,8 @@ async function startStandalone(){
     const uploaded = await fetch('/api/upload', {method:'POST',headers:authHeaders({'X-Filename':encodeURIComponent(file.name)}),body:file});
     const up = await uploaded.json();
     if(!uploaded.ok || up.error) throw new Error(up.error || '上传失败');
-    status.textContent='音频已上传，正在创建任务…';
+    status.textContent=$('standaloneSummary').checked
+      ? '正在校验 API Key 与连接…' : '音频已上传，正在创建任务…';
     const payload={path:up.path,language:$('standaloneLang').value,aiSummary:$('standaloneSummary').checked};
     if($('standaloneModel').value) payload.model=$('standaloneModel').value;
     const r = await fetch('/api/standalone', {method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)});

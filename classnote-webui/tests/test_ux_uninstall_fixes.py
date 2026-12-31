@@ -91,6 +91,8 @@ def test_standalone_without_ai_summary_works_without_key(live, server, monkeypat
 def test_process_with_key_still_enqueues(live, server, monkeypatch):
     """配置了 Key 的课程任务仍然正常入队。"""
     monkeypatch.setattr(server, "_get_api_key", lambda *a, **k: ("sk-test", "测试"))
+    monkeypatch.setattr(server, "test_deepseek_connection",
+                        lambda *a, **k: {"authenticated": True, "modelAvailable": True})
     jobs_mod = server._jobs()
     calls = []
     monkeypatch.setattr(jobs_mod, "submit",
@@ -113,6 +115,8 @@ def test_standalone_ai_summary_with_key_enqueues(live, server, monkeypatch):
     audio = upload_dir / "with-key.m4a"
     audio.write_bytes(b"fake-audio")
     monkeypatch.setattr(server, "_get_api_key", lambda *a, **k: ("sk-test", "测试"))
+    monkeypatch.setattr(server, "test_deepseek_connection",
+                        lambda *a, **k: {"authenticated": True, "modelAvailable": True})
     jobs_mod = server._jobs()
     calls = []
     monkeypatch.setattr(jobs_mod, "submit_standalone",

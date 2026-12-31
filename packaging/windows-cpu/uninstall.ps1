@@ -427,7 +427,7 @@ $startButton.Add_Click({
         $script:UICountText.Text = "已删除文件：$($state.Files)（含字节码 $($state.Bytecode)）；已清理空目录：$($state.Dirs)；跳过：$($state.Skipped)"
         $script:UninstallWindow.Dispatcher.Invoke([System.Windows.Threading.DispatcherPriority]::Background, [Action]{})
         [System.Windows.Forms.Application]::DoEvents()
-    }.GetNewClosure()
+    }
     try {
         $result = Invoke-UninstallWork -Root $script:UninstallRoot -Approved $script:UninstallApproved -Hashes $script:UninstallHashes -Progress $sink
     } catch {
@@ -443,7 +443,7 @@ $startButton.Add_Click({
     $script:UIExecutePanel.Visibility = 'Collapsed'
     $script:UICompletePanel.Visibility = 'Visible'
     $shortcutText = if ($result.ShortcutRemoved) { '已清理' } else { '未找到或不属于本包，未处理' }
-    $summary = "卸载完成。`n`n已删除程序文件：$($result.FilesDeleted)`n其中字节码缓存：$($result.BytecodeDeleted)`n已清理空目录：$($result.DirsDeleted)`n跳过/保留清单文件：$($result.Skipped)`n桌面快捷方式：$shortcutText`n`nuserdata/ 未删除。"
+    $summary = "卸载完成。`n`n已删除程序文件：$($result.FilesDeleted)`n另清理字节码缓存：$($result.BytecodeDeleted)`n已清理空目录：$($result.DirsDeleted)`n跳过/保留清单文件：$($result.Skipped)`n桌面快捷方式：$shortcutText`n`nuserdata/ 未删除。"
     if ($result.Errors.Count -gt 0) {
         $summary += "`n`n以下项目处理失败（已保留）：`n" + ($result.Errors -join "`n")
     }

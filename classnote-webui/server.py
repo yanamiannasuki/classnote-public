@@ -1750,6 +1750,24 @@ def test_deepseek_connection(root):
             "availableModels": models}
 
 
+def _deepseek_preflight_error(root, extra_hint=""):
+    """任务入队前验证已保存的 API Key 与模型可用性；返回 None 表示通过。
+
+    返回的错误文案只包含连接测试异常原因与模型名，不包含 API Key 原文。
+    """
+    try:
+        conn = test_deepseek_connection(root)
+    except (ValueError, RuntimeError) as exc:
+        return ("DeepSeek API Key 无效或连接测试失败：%s。"
+                "请先在左侧「AI 与 API 设置」更新并测试连接后再开始处理。%s"
+                % (exc, extra_hint))
+    if not conn.get("modelAvailable", False):
+        return ("DeepSeek 模型不可用：当前配置的模型「%s」不在可用模型列表中。"
+                "请先在左侧「AI 与 API 设置」更新并测试连接后再开始处理。%s"
+                % (conn.get("model", ""), extra_hint))
+    return None
+
+
 def _remove_uploaded_temp(root, audio_path):
     """清理任务提交失败后遗留的 Web UI 上传暂存文件。"""
     upload_root = os.path.abspath(os.path.join(root, ".cache", "uploads"))
@@ -2205,6 +2223,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(
                         "尚未配置 DeepSeek API Key，请先在左侧「AI 与 API 设置」中保存后再开始处理",
                         400)
+                preflight_error = _deepseek_preflight_error(self.root)
+                if preflight_error:
+                    return self._error(preflight_error, 400)
                 try:
                     job_id = _jobs().submit(self.root, audio, course_id,
                                             language=language, model=model)
@@ -2228,6 +2249,11 @@ class Handler(BaseHTTPRequestHandler):
                             "尚未配置 DeepSeek API Key，请先在左侧「AI 与 API 设置」中保存后再开始处理"
                             "（或关闭「AI 总结」后仅转写）",
                             400)
+                    preflight_error = _deepseek_preflight_error(
+                        self.root, "（或关闭「AI 总结」后仅转写）")
+                    if preflight_error:
+                        _remove_uploaded_temp(self.root, audio)
+                        return self._error(preflight_error, 400)
                 try:
                     job_id = _jobs().submit_standalone(
                         self.root, audio,
