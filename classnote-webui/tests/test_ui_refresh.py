@@ -116,7 +116,7 @@ def test_browser_visual_fixes():
     # 4. 模型行排版与推荐按钮
     assert '<div class="model-head"><strong>' in HTML
     assert '<div class="model-actions">' in HTML
-    assert ".model-download-row .go.recommend-go{" in style
+    assert "#modelDownloads .go.recommend-go{" in style
     assert "#runtimeBox > summary{font-size:12.5px;word-break:keep-all;}" in style
     assert ".newcourse summary{display:block;line-height:32px;padding-right:4px;}" in style
     # 5. 课程下拉最小宽度
