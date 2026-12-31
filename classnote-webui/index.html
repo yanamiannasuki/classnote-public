@@ -741,7 +741,7 @@
     transition:background-color .12s ease,color .12s ease;
   }
   .courses button:hover,.tools button:hover{background:#F1F1EC;}
-  .courses button[aria-current="true"],.tools button[aria-current="true"]{background:#F4F4EF;}
+  .courses button[aria-current="true"],.tools button:not(.toggle)[aria-current="true"]{background:#F4F4EF;}
   .courses button > span:first-child,.tools button > span:first-child{
     flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   }
@@ -850,6 +850,49 @@
     .main{padding:20px 16px 90px;}
     #stopPortableTop{top:8px;right:8px;}
   }
+
+  /* ---------- 浏览器实测视觉细节修复 ---------- */
+  .tools .toggle[aria-current="true"]{
+    background:var(--ink);color:var(--paper);border-color:var(--ink);font-weight:700;
+    box-shadow:inset 0 -3px 0 var(--marker);
+  }
+  .tools .toggle[aria-current="true"]:hover{background:#2E3033;color:#fff;}
+  .rail:empty{display:none;}
+  .api-test-status:empty,.api-setting-status:empty,.api-setting-note:empty,.jobbox:empty{display:none;}
+  #apiSettingsBox .api-test-status,#apiSettingsBox .api-setting-status,#apiSettingsBox .api-setting-note,
+  #runtimeBox .api-test-status,#runtimeBox .api-setting-status,#runtimeBox .api-setting-note{
+    overflow-wrap:anywhere;word-break:break-word;
+  }
+  .side .nc-form{min-width:0;}
+  #apiKeyInput{font-size:12.5px;padding:7px 8px;}
+  #testApiBtn{background:#fff;color:var(--ink);border:1px solid var(--ink);font-weight:600;}
+  #testApiBtn:hover{background:var(--surface);color:var(--ink);}
+  #deleteApiKeyBtn{background:#fff;color:var(--danger);border:1px solid var(--danger);font-weight:600;}
+  #deleteApiKeyBtn:hover{background:var(--danger);color:#fff;}
+  .newcourse summary{display:block;line-height:32px;padding-right:4px;}
+  #runtimeBox > summary{font-size:12.5px;word-break:keep-all;}
+  .field-course{flex:1 1 160px;min-width:140px;}
+  .field-course select{flex:1 1 auto;min-width:0;}
+  .model-download-row .go{
+    background:#fff;color:var(--ink);border:1px solid var(--ink);font-weight:600;
+    margin-left:auto;white-space:nowrap;
+  }
+  .model-download-row .go:hover{background:var(--surface);color:var(--ink);}
+  .model-download-row .go.recommend-go{
+    background:var(--ink);color:var(--paper);width:100%;margin:0;
+  }
+  .model-download-row .go.recommend-go:hover{background:#2E3033;color:#fff;}
+  #modelDownloads .model-download-row{display:grid;gap:4px;padding:9px 0;}
+  #modelDownloads .model-head{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;min-width:0;}
+  #modelDownloads .model-head strong{font-weight:600;overflow-wrap:anywhere;}
+  #modelDownloads .model-size{color:var(--ink-3);font-size:11.5px;}
+  #modelDownloads .model-actions{display:flex;justify-content:flex-end;gap:8px;}
+  #modelDownloads .model-actions .go{
+    margin-left:0;min-height:30px;padding:4px 10px;font-size:12px;
+  }
+  #modelDownloads .model-actions button:not(.go){
+    font-size:12px;color:var(--ink-2);text-decoration:underline;text-underline-offset:2px;
+  }
 </style>
 </head>
 <body data-view="course">
@@ -899,7 +942,7 @@
       <summary>AI 与 API 设置</summary>
       <div class="nc-form">
         <label for="apiKeyInput">DeepSeek API Key</label>
-        <input id="apiKeyInput" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 API Key；保存后不会再次显示">
+        <input id="apiKeyInput" type="password" autocomplete="new-password" spellcheck="false" placeholder="粘贴 API Key（加密保存）">
         <button class="go" id="saveApiKeyBtn" type="button">加密保存</button>
         <button class="go" id="testApiBtn" type="button">测试连接</button>
         <button class="go" id="deleteApiKeyBtn" type="button">删除本机保存的 Key</button>
@@ -960,7 +1003,7 @@
             <input id="audioPath" type="text" spellcheck="false"
                    placeholder="D:\...\示例课程2.m4a   或直接拖文件进来">
           </span>
-          <span class="field">
+          <span class="field field-course">
             <label for="courseSel">课程</label>
             <select id="courseSel"></select>
           </span>
@@ -1835,18 +1878,21 @@ function renderModelDownloads(){
   const activeDownload=modelDownloadStates.some(t=>t.state==='downloading');
   const recommended=(state.runtime.models||[]).find(m=>m.id===state.runtime.recommendedModel);
   const recommendButton=recommended && !recommended.downloaded && !activeDownload
-    ? '<button type="button" class="go" data-model-action="start" data-model="'+escAttr(recommended.id)+'">下载推荐模型</button>' : '';
+    ? '<button type="button" class="go recommend-go" data-model-action="start" data-model="'+escAttr(recommended.id)+'">下载推荐模型</button>' : '';
   box.innerHTML=recommendButton+(state.runtime.models||[]).map(m=>{
     const t=tasks.get(m.id);
     const active=t && t.state==='downloading';
     const label=m.downloaded?'已就绪':active?'取消下载':t && ['failed','cancelled'].includes(t.state)?'重试':'下载';
-    return '<div class="model-download-row"><strong>'+esc(m.label)+'</strong> · '+esc(m.diskEstimate)
-      +(m.id===state.runtime.recommendedModel?' <span class="badge recommended">推荐</span>':'')
-      +(m.downloaded?' <span class="badge ok">已下载</span>':active?' <span class="badge run">进行中</span>':'')
+    return '<div class="model-download-row">'
+      +'<div class="model-head"><strong>'+esc(m.label)+'</strong><span class="model-size">'+esc(m.diskEstimate)+'</span>'
+      +(m.id===state.runtime.recommendedModel?'<span class="badge recommended">推荐</span>':'')
+      +(m.downloaded?'<span class="badge ok">已下载</span>':active?'<span class="badge run">进行中</span>':'')
+      +'</div>'
       +(t?'<p>'+esc(t.message)+' · 已写入 '+esc(formatBytes(t.bytes||0))+'</p>':'')
       +(active && t.totalBytes ? '<progress aria-label="估算下载进度" max="100" value="'+Math.min(99,Math.floor((t.bytes||0)*100/t.totalBytes))+'"></progress><small> 约 '+Math.min(99,Math.floor((t.bytes||0)*100/t.totalBytes))+'%</small>' : '')
-      +(!m.downloaded?'<button type="button" class="go" '+(activeDownload && !active?'disabled ':'')+'data-model-action="'+(active?'cancel':'start')+'" data-model="'+escAttr(m.id)+'">'+label+'</button>': '<button type="button" data-model-action="delete" data-model="'+escAttr(m.id)+'">删除模型</button>')
-      +'</div>';
+      +'<div class="model-actions">'
+      +(!m.downloaded?'<button type="button" class="go" '+(activeDownload && !active?'disabled ':'')+'data-model-action="'+(active?'cancel':'start')+'" data-model="'+escAttr(m.id)+'">'+label+'</button>':'<button type="button" data-model-action="delete" data-model="'+escAttr(m.id)+'">删除模型</button>')
+      +'</div></div>';
   }).join('');
   box.querySelectorAll('[data-model-action]').forEach(b=>b.onclick=()=>modelDownloadAction(b.dataset.model,b.dataset.modelAction,b));
 }

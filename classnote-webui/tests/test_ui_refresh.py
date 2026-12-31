@@ -96,3 +96,29 @@ def test_responsive_breakpoints_and_stop_button_clearance():
     assert "#stopPortableTop{top:10px;right:12px;padding:6px 10px;font-size:12px;}" in style
     # 窄屏侧栏顶部留出停止按钮高度，避免遮挡 wordmark
     assert "padding:64px 22px 22px;" in style
+
+
+def test_browser_visual_fixes():
+    """浏览器实测 5 项视觉 Bug 回归（1280x800 / 960x800）。"""
+    style = re.search(r"<style>(.*?)</style>", HTML, re.S).group(1)
+    # 1. 激活态「处理新录音」深底白字，排除 .toggle 被浅底覆盖
+    assert '.tools button:not(.toggle)[aria-current="true"]{background:#F4F4EF;}' in style
+    assert '.tools .toggle[aria-current="true"]{' in style
+    assert 'background:var(--ink);color:var(--paper);border-color:var(--ink);font-weight:700;' in style
+    # 2. 空容器不渲染空框
+    assert ".rail:empty{display:none;}" in style
+    assert ".api-test-status:empty," in style
+    # 3. API 按钮层级与溢出换行
+    assert '#testApiBtn{background:#fff;color:var(--ink);border:1px solid var(--ink);' in style
+    assert '#deleteApiKeyBtn{background:#fff;color:var(--danger);border:1px solid var(--danger);' in style
+    assert "overflow-wrap:anywhere;word-break:break-word;" in style
+    assert 'placeholder="粘贴 API Key（加密保存）"' in HTML
+    # 4. 模型行排版与推荐按钮
+    assert '<div class="model-head"><strong>' in HTML
+    assert '<div class="model-actions">' in HTML
+    assert ".model-download-row .go.recommend-go{" in style
+    assert "#runtimeBox > summary{font-size:12.5px;word-break:keep-all;}" in style
+    assert ".newcourse summary{display:block;line-height:32px;padding-right:4px;}" in style
+    # 5. 课程下拉最小宽度
+    assert 'class="field field-course"' in HTML
+    assert ".field-course{flex:1 1 160px;min-width:140px;}" in style
