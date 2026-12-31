@@ -1035,8 +1035,9 @@
             <select id="courseModel"><option value="">读取模型中…</option></select>
           </span>
           <span class="field">
-            <label for="deviceSel">转写设备</label>
-            <select id="deviceSel">
+            <label for="courseDevice">转写设备（本次）</label>
+            <select id="courseDevice">
+              <option value="">跟随默认</option>
               <option value="cpu">CPU</option>
               <option value="cuda">GPU (CUDA)</option>
             </select>
@@ -1097,10 +1098,16 @@
           <option value="auto">自动识别</option><option value="zh">中文</option><option value="en">英文</option>
         </select>
         <select id="standaloneModel" aria-label="Whisper 模型"><option value="">读取模型中…</option></select>
+        <select id="standaloneDevice" aria-label="转写设备（本次）">
+          <option value="">跟随默认</option>
+          <option value="cpu">CPU</option>
+          <option value="cuda">GPU (CUDA)</option>
+        </select>
         <button type="button" class="go" onclick="openModelDownloads()">下载模型</button>
         <label><input id="standaloneSummary" type="checkbox"> 使用 AI 总结（会产生费用）</label>
         <button class="go" id="standaloneStart" type="button">上传并处理</button>
       </div>
+      <p class="api-setting-note" id="standaloneDeviceNote"></p>
       <div class="jobbox" id="standaloneUploadStatus" hidden></div>
       <div class="standalone-tasks" id="standaloneTasks"><span class="loading">正在读取任务…</span></div>
     </section>
@@ -1960,6 +1967,7 @@ async function refreshRuntime(){
 
 function cudaDisabledReason(d){
   if(!d) return '';
+  if(d.gpuUnavailableReason) return d.gpuUnavailableReason;
   if(d.portable) return '当前 CPU 便携包不含 CUDA';
   if(!(d.gpu && d.gpu.available)) return '未检测到可用 NVIDIA GPU';
   return '';
@@ -1967,13 +1975,17 @@ function cudaDisabledReason(d){
 
 function updateDeviceSelectors(d){
   const reason=cudaDisabledReason(d);
-  for(const id of ['deviceSel','runtimeDeviceSel']){
+  for(const id of ['courseDevice','standaloneDevice','runtimeDeviceSel']){
     const sel=$(id); if(!sel) continue;
     const opt=sel.querySelector('option[value="cuda"]');
     if(opt){opt.disabled=!!reason; opt.textContent=reason?'GPU (CUDA) — '+reason:'GPU (CUDA)';}
-    sel.value=(d && d.configuredDevice)==='cpu'?'cpu':'cuda';
+    if(id==='runtimeDeviceSel') sel.value=(d && d.configuredDevice)==='cpu'?'cpu':'cuda';
+    else if(reason && sel.value==='cuda') sel.value='';
   }
   const note=$('deviceReasonNote'); if(note) note.textContent=reason||'';
+  const standaloneNote=$('standaloneDeviceNote');
+  if(standaloneNote) standaloneNote.textContent=reason?'GPU 不可用：'+reason+'，本次任务仅支持 CPU。':'';
+  updateProcessNote();
 }
 
 let deviceSwitching=false;
@@ -1993,7 +2005,8 @@ async function changeTranscribeDevice(value){
 }
 
 function processDeviceLabel(){
-  const device=state.runtime && state.runtime.configuredDevice;
+  const sel=$('courseDevice');
+  const device=(sel && sel.value) || (state.runtime && state.runtime.configuredDevice);
   if(device==='cpu') return '本地 CPU 转写';
   if(device==='cuda' || device==='gpu') return '本地 GPU 转写';
   return '本地转写';
@@ -2237,7 +2250,7 @@ async function startProcess(){
     const payload = {path:p, courseId:cid};
     if(lang) payload.language = lang;
     if($('courseModel').value) payload.model = $('courseModel').value;
-    if($('deviceSel').value) payload.device = $('deviceSel').value;
+    if($('courseDevice').value) payload.device = $('courseDevice').value;
     $('jobBox').hidden = false;
     $('jobBox').innerHTML = '<p>正在校验 API Key 与连接…</p>';
     const r = await fetch('/api/process', {
@@ -2301,7 +2314,7 @@ async function startStandalone(){
       ? '正在校验 API Key 与连接…' : '音频已上传，正在创建任务…';
     const payload={path:up.path,language:$('standaloneLang').value,aiSummary:$('standaloneSummary').checked};
     if($('standaloneModel').value) payload.model=$('standaloneModel').value;
-    if($('deviceSel').value) payload.device=$('deviceSel').value;
+    if($('standaloneDevice').value) payload.device=$('standaloneDevice').value;
     const r = await fetch('/api/standalone', {method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)});
     const d = await r.json();
     if(!r.ok || d.error) throw new Error(d.error || '无法创建任务');
@@ -2603,7 +2616,7 @@ document.addEventListener('keydown', e => {
 
 (async function boot(){
   wireProcess();
-  $('deviceSel').onchange=e=>changeTranscribeDevice(e.target.value);
+  $('courseDevice').onchange=e=>updateProcessNote();
   $('runtimeDeviceSel').onchange=e=>changeTranscribeDevice(e.target.value);
   refreshStandalone();
   refreshCourseJobs();

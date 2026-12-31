@@ -513,14 +513,70 @@ def _effective_compute_type(root, device):
     return compute
 
 
+_CUDA_REQUIRED_DLLS = ("cublas64_12.dll", "cudnn64_9.dll")
+
+
+def _cuda_dll_candidates():
+    """复用 classnote/src/dll_paths.py 的候选目录推导，但不 import torch。"""
+    dirs = []
+    for prefix in dict.fromkeys((sys.prefix, getattr(sys, "base_prefix", None) or sys.prefix)):
+        dirs.append(os.path.join(prefix, "Lib", "site-packages", "torch", "lib"))
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        py_progs = os.path.join(local_appdata, "Programs", "Python")
+        if os.path.isdir(py_progs):
+            for name in sorted(os.listdir(py_progs), reverse=True):
+                if name.lower().startswith("python"):
+                    dirs.append(os.path.join(
+                        py_progs, name, "Lib", "site-packages", "torch", "lib"))
+    for key in ("TORCH_LIB", "CLASSNOTE_CUDA_LIB_DIR"):
+        value = os.environ.get(key)
+        if value:
+            dirs.append(value)
+    try:
+        import importlib.util
+        for pkg in ("nvidia.cublas", "nvidia.cudnn"):
+            spec = importlib.util.find_spec(pkg)
+            if spec and spec.submodule_search_locations:
+                for loc in spec.submodule_search_locations:
+                    dirs.append(os.path.join(loc, "bin"))
+    except (ImportError, ValueError):
+        pass
+    return [d for d in dict.fromkeys(dirs) if d]
+
+
+def _has_cuda_runtime():
+    """检查 cuBLAS 12 + cuDNN 9 DLL 是否可见；不 import torch、不初始化 GPU。"""
+    found = set()
+    for directory in _cuda_dll_candidates():
+        for dll in _CUDA_REQUIRED_DLLS:
+            if os.path.isfile(os.path.join(directory, dll)):
+                found.add(dll)
+        if len(found) == len(_CUDA_REQUIRED_DLLS):
+            return True
+    return False
+
+
+def _portable_cpu_variant():
+    """显式 CLASSNOTE_PORTABLE_VARIANT=cpu 或传统 CPU 便携包均禁用 GPU。"""
+    variant = (os.environ.get("CLASSNOTE_PORTABLE_VARIANT") or "").strip().lower()
+    if variant == "gpu":
+        return False
+    if variant == "cpu":
+        return True
+    return bool(os.environ.get("CLASSNOTE_CODE_ROOT"))
+
+
 def _device_unavailable_reason(device):
     """返回设备不可用的中文原因；可用时返回空串。"""
     if device != "cuda":
         return ""
-    if os.environ.get("CLASSNOTE_CODE_ROOT"):
+    if _portable_cpu_variant():
         return "当前为 CPU 便携包，不含 CUDA/cuDNN 组件，无法使用 GPU 转写"
     if not _gpu_info().get("available"):
         return "未检测到可用 NVIDIA GPU，无法使用 CUDA 转写"
+    if not _has_cuda_runtime():
+        return "未检测到 CUDA/cuDNN 运行库（cublas64_12.dll / cudnn64_9.dll），无法使用 CUDA 转写"
     return ""
 
 
@@ -651,7 +707,7 @@ def runtime_status(root):
         _model_path(root, default_model), default_spec["id"] if default_spec else None)
     ram = _system_memory_bytes()
     portable = bool(os.environ.get("CLASSNOTE_CODE_ROOT"))
-    gpu = {"available": False} if portable else _gpu_info()
+    gpu = {"available": False} if _portable_cpu_variant() else _gpu_info()
     if portable:
         gib = 1024 ** 3
         recommended = "small" if ram and ram >= 12 * gib else "base" if ram and ram >= 6 * gib else "tiny"
@@ -670,6 +726,8 @@ def runtime_status(root):
         "configuredDevice": configured_device,
         "computeType": _effective_compute_type(root, configured_device),
         "gpuAvailable": bool(gpu.get("available")),
+        "cudaRuntimeAvailable": _has_cuda_runtime(),
+        "gpuUnavailableReason": _device_unavailable_reason("cuda"),
         "recommendedModel": recommended,
         "recommendationReason": reason,
         "systemMemoryBytes": ram,

@@ -39,7 +39,7 @@ def test_existing_ids_apis_and_security_flows_preserved():
         "view-tasks", "view-trash", "courseSel", "processNewCourseBtn",
         "processNewCourseDialog", "processNewCourseCreate", "processNewCourseCancel",
         "pcId", "pcName", "pcDir", "pcLang", "pcCategory", "audioPath", "langSel",
-        "courseModel", "deviceSel", "runtimeDeviceSel", "deviceStatus",
+        "courseModel", "courseDevice", "standaloneDevice", "runtimeDeviceSel", "deviceStatus",
         "startBtn", "dropZone", "jobBox", "processDeviceNote",
         "standaloneFile", "standaloneLang", "standaloneModel", "standaloneSummary",
         "standaloneStart", "standaloneUploadStatus", "standaloneTasks",

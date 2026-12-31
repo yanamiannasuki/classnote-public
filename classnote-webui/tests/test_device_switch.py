@@ -189,7 +189,8 @@ def test_submit_rejects_cuda_device_override(live, server, monkeypatch):
 
 
 def test_frontend_device_selectors_and_switch_handler():
-    assert 'id="deviceSel"' in HTML
+    assert 'id="courseDevice"' in HTML
+    assert 'id="standaloneDevice"' in HTML
     assert 'id="runtimeDeviceSel"' in HTML
     assert 'id="deviceStatus"' in HTML
     assert 'id="deviceReasonNote"' in HTML
@@ -199,6 +200,6 @@ def test_frontend_device_selectors_and_switch_handler():
     assert "fetch('/api/settings/device'" in HTML
     assert "function updateDeviceSelectors(d)" in HTML
     assert "function changeTranscribeDevice(value)" in HTML
-    assert "payload.device = $('deviceSel').value;" in HTML
-    assert "$('deviceSel').onchange=" in HTML
+    assert "payload.device = $('courseDevice').value;" in HTML
+    assert "$('courseDevice').onchange=" in HTML
     assert "$('runtimeDeviceSel').onchange=" in HTML
