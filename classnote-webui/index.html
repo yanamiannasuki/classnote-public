@@ -717,6 +717,139 @@
   }
 .model-download-row{padding:.65rem 0;border-bottom:1px solid var(--line,#ddd)}
 .model-download-row p{margin:.3rem 0}.model-download-row progress{max-width:80%}
+
+  /* ---------- v0.1.0 UI 精修：层级、控件一致性、响应式 ---------- */
+  :root{
+    --card:#FFFFFF;
+    --surface:#F4F4EF;
+    --radius:6px;
+    --shadow-sm:0 1px 2px rgba(23,24,26,.06);
+    --shadow-md:0 12px 32px rgba(23,24,26,.14);
+    --ok:#1F7A3D;
+    --warn:#C98A00;
+    --danger:#B42318;
+    --focus-ring:0 0 0 3px rgba(244,222,106,.55);
+  }
+  .app{grid-template-columns:248px minmax(0,1fr) 220px;}
+  .side{padding:34px 18px 44px 32px;}
+  .main{padding:34px clamp(24px,4vw,56px) 140px;}
+  .outline{padding:34px 22px 44px 18px;}
+
+  .courses button,.tools button{
+    min-height:34px;align-items:center;border-radius:4px;
+    padding:6px 10px 6px 11px;margin-left:-11px;
+    transition:background-color .12s ease,color .12s ease;
+  }
+  .courses button:hover,.tools button:hover{background:#F1F1EC;}
+  .courses button[aria-current="true"],.tools button[aria-current="true"]{background:#F4F4EF;}
+  .courses button > span:first-child,.tools button > span:first-child{
+    flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+  }
+  .courses .n,.tools .n{flex:0 0 auto;}
+
+  .field{display:inline-flex;align-items:center;gap:8px;min-width:0;}
+  .field-audio{flex:1 1 320px;min-width:220px;}
+  .field-audio input{flex:1 1 auto;min-width:0;}
+  .field label,.process label{white-space:nowrap;font-weight:500;}
+  .process-row{gap:10px 14px;}
+  .process input[type=text],.process select,.standalone-form input,.standalone-form select,
+  .nc-form input,.nc-form select{
+    min-height:36px;border-radius:var(--radius);border:1px solid var(--rule);
+    padding:7px 10px;transition:border-color .12s ease,box-shadow .12s ease;
+  }
+  .process input[type=text]:hover,.process select:hover,.standalone-form input:hover,
+  .standalone-form select:hover,.nc-form input:hover,.nc-form select:hover{border-color:#C8C8C0;}
+  .process input[type=text]:focus,.process select:focus,.standalone-form input:focus,
+  .standalone-form select:focus,.nc-form input:focus,.nc-form select:focus{
+    outline:2px solid var(--ink);outline-offset:-1px;box-shadow:var(--focus-ring);
+  }
+  .toggle,.process .go,.standalone-form .go,.nc-form .go,.model-download-row .go{
+    border-radius:var(--radius);min-height:36px;padding:8px 16px;font-weight:600;
+    transition:background-color .12s ease,color .12s ease;
+  }
+  .toggle:hover,.process .go:hover,.standalone-form .go:hover,.nc-form .go:hover,
+  .model-download-row .go:hover{background:#2E3033;color:#fff;}
+  .process .new-course-inline,.nc-dialog .cancel,.nc-dialog .dialog-actions .cancel{
+    border-radius:var(--radius);min-height:36px;padding:7px 12px;
+    transition:border-color .12s ease,color .12s ease,background-color .12s ease;
+  }
+  .process .new-course-inline:hover,.nc-dialog .cancel:hover{border-color:var(--ink);color:var(--ink);background:var(--surface);}
+  .note-delete{color:var(--danger);}
+  .note-delete:hover{color:#7F1D1D;}
+
+  dialog.nc-dialog{
+    border-radius:10px;box-shadow:var(--shadow-md);
+    width:min(420px,calc(100vw - 32px));
+  }
+  dialog.nc-dialog[open]{position:fixed;inset:0;margin:auto;}
+  dialog.nc-dialog::backdrop{background:rgba(23,24,26,.42);}
+  .nc-dialog-body{padding:22px 24px;position:relative;}
+  .nc-dialog-body h3{font-family:var(--serif);font-size:19px;margin:0 0 14px;padding-right:30px;}
+  .dialog-close{
+    position:absolute;top:10px;right:10px;width:30px;height:30px;border-radius:var(--radius);
+    font-size:19px;line-height:1;color:var(--ink-3);text-align:center;
+  }
+  .dialog-close:hover{background:var(--surface);color:var(--ink);}
+
+  .badge{
+    display:inline-flex;align-items:center;padding:1px 8px;border-radius:999px;
+    font-size:11px;font-weight:600;line-height:1.6;white-space:nowrap;vertical-align:middle;
+  }
+  .badge.ok{background:#ECF7EE;color:#14532D;}
+  .badge.warn{background:#FFF6E0;color:#7A4D00;}
+  .badge.err{background:#FDECEC;color:#7F1D1D;}
+  .badge.run{background:#EEF3FB;color:#1E4C8A;}
+  .badge.recommended{background:#FFF6D6;color:#6E4F00;}
+  .badge.neutral{background:var(--surface);color:var(--ink-2);}
+
+  .jobbox .bar,.standalone-task .bar{height:5px;border-radius:999px;background:var(--surface);}
+  .jobbox .bar i,.standalone-task .bar i{border-radius:999px;}
+  .jobbox,.standalone-task{border:1px solid var(--rule-soft);border-radius:var(--radius);
+    background:var(--card);padding:12px 14px;box-shadow:var(--shadow-sm);}
+  .standalone-task{border-top:1px solid var(--rule-soft);}
+  .main .empty{padding:20px 22px;border:1px dashed var(--rule);border-radius:var(--radius);background:#FDFDFB;}
+  .head h1,.view-head h1,.doc-title{overflow-wrap:anywhere;}
+  .jobbox dd,.standalone-task small,.api-setting-note,.api-test-status,.rail .tick .label{overflow-wrap:anywhere;}
+  .doc-title .title-input{max-width:100%;}
+
+  .newcourse summary{min-height:32px;display:flex;align-items:center;}
+  details.newcourse[open] summary{color:var(--ink);font-weight:600;}
+  .nc-form{gap:8px;}
+  .api-setting-note{margin:6px 0;}
+  .api-test-status{border-radius:0 4px 4px 0;}
+  .model-download-row{
+    display:flex;flex-wrap:wrap;align-items:center;gap:8px;
+    padding:10px 0;border-bottom:1px solid var(--rule-soft);
+  }
+  .model-download-row p{flex:1 1 100%;margin:2px 0;}
+  .model-download-row progress{flex:1 1 140px;max-width:100%;}
+  .model-download-row .go{margin-left:auto;}
+
+  @media (min-width:1241px){
+    body:not([data-view="course"]) .app{grid-template-columns:248px minmax(0,1fr);}
+  }
+  @media (max-width:1240px){
+    .app{grid-template-columns:220px minmax(0,1fr);}
+    .main{padding:30px 32px 120px;}
+  }
+  @media (max-width:960px){
+    .app{grid-template-columns:1fr;}
+    .side{
+      position:static;height:auto;border-right:0;border-bottom:1px solid var(--rule);
+      padding:64px 22px 22px;
+    }
+    .main{padding:24px 22px 100px;}
+    #stopPortableTop{top:10px;right:12px;padding:6px 10px;font-size:12px;}
+    .courses,.tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:4px 12px;}
+    .courses button,.tools button{margin-left:0;}
+    .tools .toggle{grid-column:1/-1;margin:8px 0;}
+    .process-row .field{flex:1 1 240px;}
+  }
+  @media (max-width:820px){
+    .side{padding:60px 16px 18px;}
+    .main{padding:20px 16px 90px;}
+    #stopPortableTop{top:8px;right:8px;}
+  }
 </style>
 </head>
 <body data-view="course">
@@ -822,26 +955,36 @@
       <p class="view-note">给课程新增一讲：粘贴本地音频路径，或把文件拖进下方区域。</p>
       <div class="process">
         <div class="process-row">
-          <label for="audioPath">音频路径</label>
-          <input id="audioPath" type="text" spellcheck="false"
-                 placeholder="D:\...\示例课程2.m4a   或直接拖文件进来">
-          <label for="courseSel">课程</label>
-          <select id="courseSel"></select>
+          <span class="field field-audio">
+            <label for="audioPath">音频路径</label>
+            <input id="audioPath" type="text" spellcheck="false"
+                   placeholder="D:\...\示例课程2.m4a   或直接拖文件进来">
+          </span>
+          <span class="field">
+            <label for="courseSel">课程</label>
+            <select id="courseSel"></select>
+          </span>
           <button type="button" class="new-course-inline" id="processNewCourseBtn">+ 新建课程</button>
-          <label for="langSel">语言</label>
-          <select id="langSel">
-            <option value="">跟随课程</option>
-            <option value="zh">中文 zh</option>
-            <option value="auto">自动 auto</option>
-            <option value="en">英文 en</option>
-          </select>
-          <label for="courseModel">Whisper 模型</label>
-          <select id="courseModel"><option value="">读取模型中…</option></select>
-          <label for="deviceSel">转写设备</label>
-          <select id="deviceSel">
-            <option value="cpu">CPU</option>
-            <option value="cuda">GPU (CUDA)</option>
-          </select>
+          <span class="field">
+            <label for="langSel">语言</label>
+            <select id="langSel">
+              <option value="">跟随课程</option>
+              <option value="zh">中文 zh</option>
+              <option value="auto">自动 auto</option>
+              <option value="en">英文 en</option>
+            </select>
+          </span>
+          <span class="field">
+            <label for="courseModel">Whisper 模型</label>
+            <select id="courseModel"><option value="">读取模型中…</option></select>
+          </span>
+          <span class="field">
+            <label for="deviceSel">转写设备</label>
+            <select id="deviceSel">
+              <option value="cpu">CPU</option>
+              <option value="cuda">GPU (CUDA)</option>
+            </select>
+          </span>
           <button type="button" class="go" onclick="openModelDownloads()">下载模型</button>
           <button class="go" id="startBtn" type="button">开始处理</button>
         </div>
@@ -854,6 +997,7 @@
       </div>
       <dialog class="nc-dialog" id="processNewCourseDialog" aria-labelledby="processNewCourseTitle">
         <div class="nc-dialog-body">
+          <button type="button" class="dialog-close" id="processNewCourseClose" aria-label="关闭弹窗" onclick="closeProcessNewCourse()">×</button>
           <h3 id="processNewCourseTitle">新建课程</h3>
           <div class="nc-form">
             <label for="pcId">id（小写英文）</label>
@@ -1697,10 +1841,11 @@ function renderModelDownloads(){
     const active=t && t.state==='downloading';
     const label=m.downloaded?'已就绪':active?'取消下载':t && ['failed','cancelled'].includes(t.state)?'重试':'下载';
     return '<div class="model-download-row"><strong>'+esc(m.label)+'</strong> · '+esc(m.diskEstimate)
-      +(m.id===state.runtime.recommendedModel?' · 推荐':'')
+      +(m.id===state.runtime.recommendedModel?' <span class="badge recommended">推荐</span>':'')
+      +(m.downloaded?' <span class="badge ok">已下载</span>':active?' <span class="badge run">进行中</span>':'')
       +(t?'<p>'+esc(t.message)+' · 已写入 '+esc(formatBytes(t.bytes||0))+'</p>':'')
       +(active && t.totalBytes ? '<progress aria-label="估算下载进度" max="100" value="'+Math.min(99,Math.floor((t.bytes||0)*100/t.totalBytes))+'"></progress><small> 约 '+Math.min(99,Math.floor((t.bytes||0)*100/t.totalBytes))+'%</small>' : '')
-      +(!m.downloaded?'<button type="button" class="go" '+(activeDownload && !active?'disabled ':'')+'data-model-action="'+(active?'cancel':'start')+'" data-model="'+escAttr(m.id)+'">'+label+'</button>': '<span> · 已下载</span> <button type="button" data-model-action="delete" data-model="'+escAttr(m.id)+'">删除模型</button>')
+      +(!m.downloaded?'<button type="button" class="go" '+(activeDownload && !active?'disabled ':'')+'data-model-action="'+(active?'cancel':'start')+'" data-model="'+escAttr(m.id)+'">'+label+'</button>': '<button type="button" data-model-action="delete" data-model="'+escAttr(m.id)+'">删除模型</button>')
       +'</div>';
   }).join('');
   box.querySelectorAll('[data-model-action]').forEach(b=>b.onclick=()=>modelDownloadAction(b.dataset.model,b.dataset.modelAction,b));
@@ -1952,7 +2097,7 @@ function renderJob(j){
     + '<dl>'
     + '<dt>文件</dt><dd>'+esc(j.audio || '')+'</dd>'
     + '<dt>课程</dt><dd>'+esc(j.courseName || '')+'</dd>'
-    + '<dt>状态</dt><dd>'+esc(stateText)+(partial ? '（部分）' : '')+'　'+esc(j.message || '')+'</dd>'
+    + '<dt>状态</dt><dd><span class="badge '+stateBadgeClass(j.state)+'">'+esc(stateText)+(partial ? '（部分）' : '')+'</span>　'+esc(j.message || '')+'</dd>'
     + '<dt>已用</dt><dd>'+(j.elapsedSec ? j.elapsedSec.toFixed(0)+' 秒' : '—')+'</dd>';
   if(j.outputs && j.outputs.note){
     html += '<dt>笔记</dt><dd>'+esc(j.outputs.note)+'</dd>';
@@ -1975,6 +2120,14 @@ function renderJob(j){
   if(j.state === 'done' && Object.keys(j.outputs||{}).length)
     html += '<p><a href="/api/jobs/'+encodeURIComponent(j.id)+'/export">导出结果包（不含原音频）</a></p>';
   box.innerHTML = html;
+}
+
+function stateBadgeClass(state){
+  if(state==='done') return 'ok';
+  if(state==='failed' || state==='interrupted') return 'err';
+  if(state==='running') return 'run';
+  if(state==='cancelled') return 'warn';
+  return 'neutral';
 }
 
 function explainTaskError(message){
@@ -2136,7 +2289,7 @@ function renderStandalone(jobs){
     if(j.logFile) actions+='<a target="_blank" rel="noopener" href="/api/jobs/'+encodeURIComponent(j.id)+'/log">查看技术日志</a>';
     if(j.state==='done' && Object.keys(j.outputs||{}).length) actions+='<a href="/api/jobs/'+encodeURIComponent(j.id)+'/export">导出结果包（不含原音频）</a>';
     const hint=j.error?explainTaskError(j.error):'';
-    return '<div class="standalone-task" data-job="'+escAttr(j.id)+'"><strong>'+esc(j.audio)+'</strong>　'+esc(j.state)+'　'+esc(j.message||'')
+    return '<div class="standalone-task" data-job="'+escAttr(j.id)+'"><strong>'+esc(j.audio)+'</strong>　<span class="badge '+stateBadgeClass(j.state)+'">'+esc(j.state)+'</span>　'+esc(j.message||'')
       +'<div class="bar"><i style="width:'+pct+'%"></i></div><small>模型 '+esc(j.model||'项目默认')+' · 约 '+days+' 天后自动清理'+(j.aiSummary?' · 已启用 AI 总结':' · 仅转写')+'</small>'
       +(j.error?'<p class="err">'+esc(j.error)+'</p>':'')
       +(hint?'<p class="api-setting-note">建议：'+esc(hint)+'</p>':'')
