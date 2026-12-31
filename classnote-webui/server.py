@@ -196,6 +196,15 @@ def _jobs():
     _JOBS_MOD = _j
     return _JOBS_MOD
 
+
+def _gpu_addon():
+    """惰性导入 GPU 运行包模块 gpu_addon.py（缺这个文件时给出明确提示）。"""
+    try:
+        import gpu_addon as _g               # noqa: PLC0415
+    except Exception as exc:                    # noqa: BLE001
+        raise RuntimeError("GPU 运行包模块 gpu_addon.py 不可用：%s" % exc)
+    return _g
+
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -2045,6 +2054,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"downloads": model_downloads.status()})
             if path == "/api/runtime":
                 return self._json(_jobs().runtime_status(self.root))
+            if path == "/api/gpu/addon":
+                return self._json(_gpu_addon().status(self.root))
             if path.startswith("/api/jobs/"):
                 tail = path[len("/api/jobs/"):].strip("/").split("/")
                 jid = tail[0]
@@ -2240,7 +2251,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/portable/stop" and os.environ.get("CLASSNOTE_CODE_ROOT"):
                 import model_downloads
                 if (any(j["state"] in ("queued", "running") for j in _jobs().list_jobs(1000))
-                        or any(t["state"] == "downloading" for t in model_downloads.status())):
+                        or any(t["state"] == "downloading" for t in model_downloads.status())
+                        or _gpu_addon().is_downloading(self.root)):
                     return self._error("请先等待任务和模型下载结束", 409)
                 self._json({"stopping": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -2262,6 +2274,24 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/models/download/cancel":
                 import model_downloads
                 return self._json(model_downloads.cancel(payload.get("model")))
+            if path == "/api/gpu/addon/download":
+                try:
+                    task = _gpu_addon().start(self.root)
+                except (ValueError, RuntimeError) as exc:
+                    return self._error(str(exc), 400)
+                return self._json(task, 202)
+            if path == "/api/gpu/addon/cancel":
+                try:
+                    return self._json(_gpu_addon().cancel(self.root))
+                except (ValueError, RuntimeError) as exc:
+                    return self._error(str(exc), 400)
+            if path == "/api/gpu/addon/remove":
+                try:
+                    return self._json(_gpu_addon().remove(self.root))
+                except (ValueError, RuntimeError) as exc:
+                    return self._error(str(exc), 400)
+                except OSError:
+                    return self._error("GPU 运行包文件被占用或无法删除，请关闭相关程序后重试", 409)
             if path == "/api/process":
                 audio = (payload.get("path") or "").strip().strip('"')
                 course_id = (payload.get("courseId") or "").strip()
@@ -2885,6 +2915,13 @@ def main(argv=None):
 
     Handler.root = root
     url = "http://%s:%d/" % (args.host, args.port)
+
+    # 已安装的 GPU 运行包（G2 Addon）把运行库目录登记给运行期探测：
+    # 仅补位，不改写 courses.yaml 的默认设备。
+    try:
+        _gpu_addon().activate(root)
+    except Exception as exc:                        # noqa: BLE001
+        print("⚠️  GPU 运行包探测失败（不影响 CPU 使用）：%s" % exc)
 
     # 初始化任务系统：加载历史状态、启动唯一的串行 worker。
     # 历史里 running/queued 的任务会被标成 interrupted（**不会自动重跑**）。

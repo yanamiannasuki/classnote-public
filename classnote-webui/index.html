@@ -977,6 +977,13 @@
         <p class="api-setting-note" id="deviceReasonNote"></p>
         <p class="api-test-status" id="deviceStatus" role="status" aria-live="polite"></p>
       </div>
+      <div class="gpu-addon" id="gpuAddonBox">
+        <h3>GPU 运行包</h3>
+        <p class="api-setting-note" id="gpuAddonProbe">正在探测本机显卡与 CUDA 运行库…</p>
+        <div class="model-actions" id="gpuAddonActions"></div>
+        <progress id="gpuAddonProgress" max="100" value="0" hidden aria-label="GPU 运行包下载进度"></progress>
+        <p class="api-test-status" id="gpuAddonMessage" role="status" aria-live="polite"></p>
+      </div>
       <div class="api-setting-note" id="modelInventory"></div>
       <div id="modelDownloads" aria-live="polite"></div>
     </details>
@@ -1947,6 +1954,78 @@ async function modelDownloadAction(model,action,button){
   finally{modelDownloadBusy=false; button.disabled=false;}
 }
 
+let gpuAddonState=null;
+let gpuAddonTimer=null;
+let gpuAddonBusy=false;
+function isGpuTaskActive(d){
+  const t=d && d.task;
+  return !!(t && ['downloading','verifying','extracting'].includes(t.state));
+}
+function renderGpuAddon(d){
+  if(!d) return;
+  const probeEl=$('gpuAddonProbe'), actionsEl=$('gpuAddonActions'), msgEl=$('gpuAddonMessage'), bar=$('gpuAddonProgress');
+  if(!probeEl || !actionsEl || !msgEl || !bar) return;
+  let probe='';
+  if(d.gpuAvailable){
+    probe='本机探测：NVIDIA 显卡 '+(d.gpuName||'已识别')+'；CUDA 运行库';
+    if(d.addonInstalled) probe+='已由 GPU 运行包提供（v'+(d.addonVersion||d.version)+'，'+(d.addonBytes?formatBytes(d.addonBytes):'已安装')+'）';
+    else if(d.cudaRuntimeAvailable) probe+='已在本机就绪（系统环境）';
+    else probe+='缺失（cublas64_12.dll / cudnn64_9.dll）';
+  }else{
+    probe='本机探测：未检测到 NVIDIA 显卡，无需安装 GPU 运行包';
+  }
+  probeEl.textContent=probe;
+  const t=d.task;
+  const active=isGpuTaskActive(d);
+  let buttons='';
+  if(active){
+    buttons='<button type="button" class="go" data-gpu-action="cancel">取消下载</button>';
+  }else if(d.addonInstalled){
+    buttons='<button type="button" data-gpu-action="remove">移除 GPU 运行包</button>';
+  }else if(d.canDownload){
+    const retry=t && ['failed','cancelled'].includes(t.state);
+    buttons='<button type="button" class="go" data-gpu-action="download">'+(retry?'重试下载 GPU 运行包':'下载 GPU 运行包')+'</button>';
+  }
+  actionsEl.innerHTML=buttons;
+  actionsEl.querySelectorAll('[data-gpu-action]').forEach(b=>b.onclick=()=>gpuAddonAction(b.dataset.gpuAction,b));
+  if(active && t && t.totalBytes){
+    const pct=Math.max(0,Math.min(99,Math.floor((t.bytes||0)*100/t.totalBytes)));
+    bar.hidden=false; bar.value=pct;
+  }else{
+    bar.hidden=true; bar.value=0;
+  }
+  if(t && t.message){ msgEl.textContent=t.message; msgEl.className='api-test-status '+(t.state==='failed'?'err':'ok'); }
+  else if(d.reason){ msgEl.textContent=d.reason; msgEl.className='api-test-status'; }
+  else msgEl.textContent='';
+}
+async function refreshGpuAddon(){
+  if(gpuAddonTimer){clearTimeout(gpuAddonTimer); gpuAddonTimer=null;}
+  try{
+    const r=await fetch('/api/gpu/addon'); const d=await r.json();
+    if(!r.ok || d.error) throw new Error(d.error||'状态读取失败');
+    const wasActive=isGpuTaskActive(gpuAddonState);
+    gpuAddonState=d; renderGpuAddon(d);
+    if(wasActive && !isGpuTaskActive(d)) await refreshRuntime();
+    if(isGpuTaskActive(d)) gpuAddonTimer=setTimeout(refreshGpuAddon,2000);
+  }catch(e){
+    const probeEl=$('gpuAddonProbe');
+    if(probeEl) probeEl.textContent='GPU 运行包状态读取失败：'+e.message;
+  }
+}
+async function gpuAddonAction(action,button){
+  if(gpuAddonBusy) return;
+  if(action==='remove' && !confirm('移除 GPU 运行包？只会删除运行库目录 runtime/cuda-lib，不会动 CPU 主包与 userdata/ 里的课程、笔记和配置。')) return;
+  gpuAddonBusy=true; if(button) button.disabled=true;
+  try{
+    const path=action==='download'?'/api/gpu/addon/download':action==='cancel'?'/api/gpu/addon/cancel':'/api/gpu/addon/remove';
+    const r=await fetch(path,{method:'POST',headers:authHeaders({'Content-Type':'application/json'}),body:'{}'});
+    const d=await r.json(); if(!r.ok || d.error) throw new Error(d.error||'操作失败');
+    await refreshGpuAddon();
+    if(action==='remove') await refreshRuntime();
+  }catch(e){alert(e.message);}
+  finally{gpuAddonBusy=false; if(button) button.disabled=false;}
+}
+
 async function refreshRuntime(){
   try{
     const r=await fetch('/api/runtime'); const d=await r.json();
@@ -2626,6 +2705,7 @@ document.addEventListener('keydown', e => {
   setInterval(refreshStandalone, 10000);
   setInterval(refreshTrash, 30000);
   refreshModelDownloads();
+  refreshGpuAddon();
   setInterval(refreshRuntime, 60000);
   try{
     const r = await fetch('/api/courses');

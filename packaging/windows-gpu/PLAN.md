@@ -1,9 +1,28 @@
-# Classnote Windows GPU 便携版打包方案（阶段 2 设计稿）
+# Classnote Windows GPU 便携版打包方案（G2 路线实施稿）
 
 编写时间：2026-12-31
-状态：**设计稿 / 待用户拍板**；本轮未下载 CUDA/cuDNN/PyTorch 大包、未构建 GPU 二进制包。
-基线：`main` @ `9f3a391`，阶段 1 代码位于 `hive/workbuddy`。
+状态：**用户已拍板 5 项决策，按 G2 路线实施**；本轮完成规划定稿、`build_addon.py` + 依赖锁、Web UI 本机探测/一键下载/卸载与 mock 回归测试；**本轮未下载 CUDA/cuDNN/PyTorch 大包、未产出实包**（实包项见 §8）。
+基线：`b4bf471`（阶段 1：CPU/GPU 设备选择 + 本规划初稿，已快进合入 `hive/workbuddy-app`）。
 参考：`docs/plans/gpu-device-selection-and-portable-plan.md`。
+
+---
+
+## 0. 用户已拍板的决策（2026-12-31，立即生效）
+
+| # | 决策项 | 结论 |
+| :--- | :--- | :--- |
+| 1 | 包形态 | **G2**：CPU 主包保持 ~170MB、零 NVIDIA 二进制；GPU 运行库作为**可选 Addon** 单独分发（`Classnote-GPU-v0.x.y.zip`）。 |
+| 2 | 获取方式 | **先探测本机**是否已有可用的 `cublas64_12.dll` + `cudnn64_9.dll`（复用 `jobs._cuda_dll_candidates()` / `_has_cuda_runtime()`）；没有时提供**网页一键联网下载**，安装到 `<portable>/runtime/cuda-lib/`。 |
+| 3 | 默认设备 | **保持 `cpu`**：装好 Addon **不自动改写** `courses.yaml`，由用户在界面手动切换为 GPU。 |
+| 4 | 合规 | **接受**在 GPU Addon 内随附 NVIDIA cuDNN 9 / cuBLAS 12 的版权声明与 EULA 流转条款（仅 object code、禁止逆向、免责）。CPU 主包继续零 NVIDIA 二进制。 |
+| 5 | 硬件与命名 | **NVIDIA CUDA 12 + cuDNN 9**；产物与 Release 附件统一命名 **`Classnote-GPU-v0.x.y`**（`Classnote-GPU-v0.x.y.zip`，并附 `.sha256` 校验文件）。 |
+
+实现位置（本轮）：
+- `packaging/windows-gpu/build_addon.py`：按 `requirements.gpu.lock` 校验/获取 wheel，只提取 `nvidia/cublas/bin`、`nvidia/cudnn/bin` 的 DLL 与许可文本，产出 Addon zip + `.sha256`。
+- `packaging/windows-gpu/requirements.gpu.lock`：仅锁定 `nvidia-cublas-cu12==12.9.2.10`、`nvidia-cudnn-cu12==9.29.0.40`（Windows wheel + SHA256）。
+- `classnote-webui/gpu_addon.py`：本机探测、后台下载（进度/取消/重试）、SHA256 校验、安全解压（防穿越/链接）、磁盘空间检查、`addon-manifest.json`、一键卸载。
+- `classnote-webui/server.py`：`GET /api/gpu/addon`、`POST /api/gpu/addon/{download,cancel,remove}`（写接口走 token + 同源校验）、启动时登记已安装 Addon。
+- `classnote-webui/index.html`：「运行状态与 Whisper 模型」面板新增 GPU 运行包区块（先显示探测结果，有 N 卡缺运行库时显示下载/进度/取消/重试/移除）。
 
 ---
 
@@ -54,27 +73,24 @@
 
 ---
 
-## 4. 默认配置与回退设计
+## 4. 默认配置与回退设计（按拍板决定：默认设备保持 CPU）
 
-- `bootstrap.py`（GPU 版 / Addon 启用后）初始化 `userdata/courses.yaml`：
-  - `device: cuda`
-  - `compute_type: int8_float16`
-  - `whisper_model: small`（沿用 CPU 版起点，显存充足时用户可在界面改大）
-  - `CLASSNOTE_PORTABLE_VARIANT=gpu`，避免 `CLASSNOTE_CODE_ROOT` 被误判为 CPU 便携包而强制锁死 GPU。
+- **Addon 安装不改写 `userdata/courses.yaml`**：`courses.yaml` 的 `device` 保持 `cpu`、`compute_type` 保持 `int8`；用户需要 GPU 时在侧栏「转写设备」手动切到 `GPU (CUDA)`（`/api/settings/device`）。
+- **Addon 生效方式**：安装到 `<portable>/runtime/cuda-lib/` 后，`gpu_addon.activate()` 仅补位设置 `CLASSNOTE_CUDA_LIB_DIR=<portable>/runtime/cuda-lib` 与 `CLASSNOTE_PORTABLE_VARIANT=gpu`（外部已显式设置则不覆盖），让 `jobs._has_cuda_runtime()` 与 `classnote/src/dll_paths.py` 能发现运行库；卸载时还原环境变量。
 - **启动回退**：无 NVIDIA GPU 或 CUDA 运行库不完整时，`_device_unavailable_reason("cuda")` 给出中文原因，`/api/runtime` 的 `gpuUnavailableReason` 非空，前端禁用 GPU 选项；`_transcribe_device_and_compute()` 在任务执行前兜底切到 `cpu` + `int8` 并记录回退原因。
 - **用户切换**：侧栏默认设备可切 CPU/GPU；两个任务视图可按本次任务单独选跟随默认/CPU/GPU；选 CPU 时 CUDA 专用精度自动回退 `int8`。
-- **卸载**：沿用 `uninstall.ps1` 的 manifest 机制——只删 manifest 列出的程序文件，完整保留 `userdata/`。
-  - G1：GPU 运行库纳入同一 manifest；卸载后仅剩 `userdata/`。
-  - G2：Addon 独立 manifest/独立卸载入口（或「移除 GPU 运行包」按钮），只删 Addon 目录与环境变量配置，不触碰 CPU 主包与 `userdata/`；若删除 Addon，`courses.yaml` 中的 `device: cuda` 由运行期回退逻辑安全降级为 CPU int8。
+- **卸载**：`POST /api/gpu/addon/remove` 只删除 `<portable>/runtime/cuda-lib/`（目录内出现任何链接/联接则拒绝删除），不触碰 `app/`、`runtime/python`、`tools/` 与 `userdata/`；删除后 `_device_unavailable_reason("cuda")` 立即恢复「CPU 便携包」原因，`courses.yaml` 里即使残留 `device: cuda` 也由运行期回退逻辑安全降级为 CPU int8。
+  - CPU 主包自身的 `uninstall.ps1` manifest 机制保持不变（只删程序文件，保留 `userdata/`）。
 
 ---
 
-## 5. NVIDIA cuDNN 9 / cuBLAS 12 再分发合规清单
+## 5. NVIDIA cuDNN 9 / cuBLAS 12 再分发合规清单（用户已拍板接受 Addon 内随附许可）
 
-> 以下为实施前必须逐项核验的清单，**本轮未拉取 NVIDIA wheel、未做实际核验**，不声称已合规。
+> 用户已拍板：接受在 GPU Addon 内随附 NVIDIA cuDNN 9 / cuBLAS 12 的版权声明与 EULA 流转条款。
+> 本轮未拉取 NVIDIA wheel、未做实际核验，以下为构建/发布时必须逐项落实的清单：
 
 - [ ] 仅再分发 object code（DLL），不分发 NVIDIA 头文件、源码、示例或文档中的受限内容。
-- [ ] 随包附带 NVIDIA cuDNN 9 / cuBLAS 12 对应 EULA 与版权声明，并在 `第三方组件说明.md` 中登记版本、来源 wheel 与 SHA256。
+- [ ] 随包附带 NVIDIA cuDNN 9 / cuBLAS 12 对应 EULA 与版权声明（`build_addon.py` 自动收集 wheel 内 `LICENSE/NOTICE/EULA/COPYING` 文本到 `licenses/<包名>/`），并在 `第三方组件说明.md` 中登记版本、来源 wheel 与 SHA256。
 - [ ] 确认 EULA 允许向最终用户再分发（object-code-only、禁止逆向/反编译/反汇编、免责声明、商标限制等条款随包流转）。
 - [ ] 确认 `ctranslate2` wheel 中的 `cudnn64_9.dll` 与 `nvidia-cudnn-cu12` 版本契约匹配，避免重复或混版分发。
 - [ ] CPU 主包保持零 NVIDIA 二进制：`build.py` 的 `cudnn64_9.dll` 排除检查与 manifest 断言继续生效。
@@ -83,14 +99,15 @@
 
 ---
 
-## 6. 下一轮待用户拍板的决策项
+## 6. 已拍板决策（原待决策项已关闭）
 
-1. 路线选择：**G2（推荐，CPU 主包 + GPU Addon）** 还是 G1（独立 GPU 全量包）？
-2. 体积与分发方式：是否接受 Addon 约 800 MB–1 GB / G1 约 1.2–1.6 GB；Addon 是否要求支持离线 zip 导入。
-3. 硬件范围：仅 NVIDIA CUDA 12 + cuDNN 9（ Turing/Ampere 及更新架构）是否足够，是否需要旧卡降级说明。
-4. 默认设备：GPU 版/Addon 装好后是否直接将 `courses.yaml` 默认切为 `cuda` + `int8_float16`（当前设计是的），还是保持 `cpu` 让用户手动切。
-5. 版本与 Release 命名：`Classnote-GPU-v0.x.y` 或 `Classnote-GPU-Addon-v0.x.y`，以及与 CPU 主包版本绑定规则。
-6. 是否需要同步产出 GPU 版 GPL 源码归档。
+原 §6 的 6 个待拍板问题已由 §0 结论关闭：
+1. 路线：**G2**。
+2. 分发：Addon 约 800 MB–1.4 GB（按锁定 wheel 实算：cublas 553 MB + cudnn 698 MB 压缩包，解压后更大），通过 Release 附件 + 页面一键联网下载获取；离线导入不在本轮范围。
+3. 硬件：NVIDIA CUDA 12 + cuDNN 9（Turing/Ampere 及更新架构），旧卡降级说明沿用 Whisper 回退 CPU 的既有行为。
+4. 默认设备：**保持 `cpu`**，装好 Addon 不自动改写 `courses.yaml`。
+5. 命名：`Classnote-GPU-v0.x.y`（zip 与 Release 附件同名，附 `.sha256`）。
+6. GPU 版 GPL 源码归档：不单独产出（主包与 Release 的 GPL 源码归档义务不变）。
 
 ---
 
@@ -104,3 +121,17 @@
 - [ ] 设备切换：单任务设备与全局默认设备分别生效；CPU 下 CUDA 精度回退 int8。
 - [ ] 卸载：只删除程序文件，完整保留 `userdata/`（课程、笔记、配置、API Key）。
 - [ ] 合规与完整性：wheel SHA256 锁定、许可文本与 NVIDIA EULA 随包、无本机路径/密钥泄露。
+- [ ] G2 Addon 流程（有 N 卡实机）：CPU 便携包里打开「运行状态与 Whisper 模型」→ GPU 运行包区块先显示本机探测结果 → 有 N 卡缺运行库时出现「下载 GPU 运行包」→ 进度条/取消/重试 → 成功后提示「已就绪，默认仍为 CPU，可在下方手动切换为 GPU」，`courses.yaml` 的 `device` 仍为 `cpu` → 手动切换 GPU 后 `device=cuda` 实跑成功。
+- [ ] G2 本机已有运行库（系统 Python torch/lib 等）：状态显示「已在本机就绪（系统环境）」，不出现下载按钮。
+- [ ] G2 卸载：点击「移除 GPU 运行包」后 `runtime/cuda-lib/` 消失，`userdata/` 与 CPU 主包完好，GPU 选项恢复不可用。
+- [ ] Addon 校验：`Classnote-GPU-v0.1.0.zip.sha256` 随 Release 上传且与页面下载时的期望值一致；篡改 zip 后下载被拒绝并提示 SHA256 校验失败。
+
+---
+
+## 8. 待实包项（本轮未做，下一轮构建/发布时完成）
+
+1. 实跑 `build_addon.py` 产出 `Classnote-GPU-v0.1.0.zip` + `.sha256`（需联网拉取 cublas 553 MB + cudnn 698 MB wheel，未提交进 Git）。
+2. 把 zip 与 `.sha256` 作为 GitHub Release `v0.1.0` 附件上传（命名 `Classnote-GPU-v0.1.0.zip` / `Classnote-GPU-v0.1.0.zip.sha256`）——`gpu_addon.py` 默认从这个地址下载并读取 `.sha256` 校验值；如发布地址变化，用 `CLASSNOTE_GPU_ADDON_URL` / `CLASSNOTE_GPU_ADDON_SHA256` 覆盖。
+3. `packaging/windows-cpu/build.py` 的 webui 打包清单**需要补 `gpu_addon.py`**（本轮任务约束「不动 `packaging/windows-cpu/`」，未改；缺失时页面 GPU 运行包区块会提示模块不可用，CPU 功能不受影响）。
+4. 实包后在 `第三方组件说明.md` 登记 NVIDIA cuDNN 9 / cuBLAS 12 版本、wheel 来源与 SHA256、EULA 文本位置。
+5. 有 N 卡实机执行 §7 的 G2 验收项并回填验收记录。

@@ -1,0 +1,11 @@
+# Classnote GPU 运行包（G2 Addon）最小运行时依赖锁。
+#
+# 仅声明 Windows x64 的 cuBLAS 12 / cuDNN 9 运行库 wheel；CPU 主包的
+# requirements.lock 不变，CPU 主包继续零 NVIDIA 二进制。
+# build_addon.py 按本文件里的版本与 SHA256 下载/校验 wheel 后，只把
+# nvidia/cublas/bin 与 nvidia/cudnn/bin 下的 DLL、以及包内许可文本打进
+# Classnote-GPU-v<版本>.zip。
+#
+# 更新版本时请同时更新本文件与 gpu_addon.py 的 ADDON_VERSION。
+nvidia-cublas-cu12==12.9.2.10 --hash=sha256:623f43027d40d44ceadf0043f002bd25cf353e8f13ce90b9a87057019f560661
+nvidia-cudnn-cu12==9.29.0.40 --hash=sha256:69e3b98a4307d9981cdb9503e252a9c7d1d760ded838b5728db98b714ba97088
