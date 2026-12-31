@@ -107,7 +107,7 @@ def build(cache, output):
             shutil.copy2(ROOT / "classnote" / name, dest)
         web = app / "classnote-webui"
         web.mkdir(parents=True)
-        for name in ("server.py", "jobs.py", "model_downloads.py", "portable_paths.py", "portable_data.py",
+        for name in ("server.py", "jobs.py", "gpu_addon.py", "model_downloads.py", "portable_paths.py", "portable_data.py",
                      "secrets_store.py", "index.html", "icon.ico", "favicon.png"):
             shutil.copy2(ROOT / "classnote-webui" / name, web / name)
         for name in ("bootstrap.py", "启动 Classnote.vbs", "创建桌面快捷方式.vbs", "卸载辅助.vbs", "使用说明.md"):
