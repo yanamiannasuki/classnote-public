@@ -68,6 +68,12 @@ _torch_env = os.environ.get("TORCH_LIB")
 if _torch_env:
     _CANDIDATES.append(_torch_env)
 
+# 兜底 2b：GPU 运行包（G2 Addon）目录 <portable>/runtime/cuda-lib。
+# 与 jobs._cuda_dll_candidates() 共用同一环境变量名；gpu_addon.activate() 负责设置。
+_addon_env = os.environ.get("CLASSNOTE_CUDA_LIB_DIR")
+if _addon_env:
+    _CANDIDATES.append(_addon_env)
+
 # 备选：真装了 nvidia-*-cu12 pip 包时的位置
 try:
     import importlib.util as _ilu
@@ -81,6 +87,7 @@ except Exception:
 
 
 REGISTERED = []
+PRELOADED = []
 _MISSING = []
 
 
@@ -100,7 +107,52 @@ def _register():
             _MISSING.append(f"{path} -> {type(e).__name__}: {e}")
 
 
+def _preload():
+    """把 cuBLAS / cuDNN 预加载进进程。
+
+    ctranslate2 的 _ext 在真正推理时用 LoadLibrary("cublas64_12.dll") 按模块名
+    查找，仅靠 os.add_dll_directory 注册目录并不够（实测会报
+    “Library cublas64_12.dll is not found or cannot be loaded”）。
+    这里按优先级找出同时含 cublas64_12.dll 与 cudnn64_9.dll 的目录，
+    用完整路径先 CDLL 一次；之后 ctranslate2 按名称加载即可复用已载入的模块。
+    优先使用 CLASSNOTE_CUDA_LIB_DIR 指向的 GPU 运行包（G2 Addon）目录。
+    """
+    if not hasattr(os, "add_dll_directory"):
+        return
+    try:
+        import ctypes
+    except Exception:
+        return
+    dirs = []
+    addon = os.environ.get("CLASSNOTE_CUDA_LIB_DIR")
+    if addon:
+        dirs.append(addon)
+    dirs.extend(_CANDIDATES)
+    loaded = {}
+    for path in dict.fromkeys(dirs):
+        if not path or not os.path.isdir(path):
+            continue
+        if not all(os.path.isfile(os.path.join(path, dll))
+                   for dll in ("cublas64_12.dll", "cudnn64_9.dll")):
+            continue
+        for dll in ("cudnn64_9.dll", "cublasLt64_12.dll", "cublas64_12.dll"):
+            if dll in loaded:
+                continue
+            target = os.path.join(path, dll)
+            if not os.path.isfile(target):
+                continue
+            try:
+                ctypes.CDLL(target)
+                loaded[dll] = target
+                PRELOADED.append(target)
+            except OSError as e:
+                _MISSING.append(f"{target} -> {type(e).__name__}: {e}")
+        if "cublas64_12.dll" in loaded and "cudnn64_9.dll" in loaded:
+            break
+
+
 _register()
+_preload()
 
 
 def report():
@@ -112,6 +164,8 @@ def report():
             if os.path.isfile(os.path.join(p, dll)):
                 has.append(dll)
         lines.append(f"  已注册 {p}   [{', '.join(has) if has else '未发现关键 DLL'}]")
+    for p in PRELOADED:
+        lines.append(f"  已预加载 {p}")
     for m in _MISSING:
         lines.append(f"  注册失败 {m}")
     if not REGISTERED:

@@ -37,7 +37,7 @@
 - `classnote-webui/index.html`
   - 侧栏 `#runtimeDeviceSel` 设置全局默认设备；`#view-process` 的 `#courseDevice` 与 `#view-standalone` 的 `#standaloneDevice` 为单任务设备（跟随默认 / CPU / GPU (CUDA)）。
   - `gpuUnavailableReason` 非空时禁用 GPU 选项并展示原因；切换同步 `#processDeviceNote`；请求体仅在明确选择时带 `device`。
-- `classnote/src/dll_paths.py`（只读复用）：在 `import ctranslate2` 前调用 `os.add_dll_directory()` 注册上述 DLL 目录。
+- `classnote/src/dll_paths.py`：在 `import ctranslate2` 前按优先级找出同时含 `cublas64_12.dll` + `cudnn64_9.dll` 的目录（优先 `CLASSNOTE_CUDA_LIB_DIR` 指向的 Addon 目录），先 `os.add_dll_directory()` 注册，再用 `ctypes.CDLL(完整路径)` **预加载**这几个 DLL。实测只注册目录不够：ctranslate2 推理时按模块名 `LoadLibrary("cublas64_12.dll")` 会报 “Library cublas64_12.dll is not found or cannot be loaded”，预加载后 GPU 转写正常。
 - CPU 便携包现状：`packaging/windows-cpu/build.py` 主动删除 `ctranslate2/cudnn64_9.dll`，`requirements.lock` 不含 `nvidia-cublas-cu12` / `nvidia-cudnn-cu12`；`bootstrap.py` 默认 `device: cpu`、`compute_type: int8`。
 
 ---
@@ -130,8 +130,9 @@
 
 ## 8. 待实包项（本轮未做，下一轮构建/发布时完成）
 
-1. 实跑 `build_addon.py` 产出 `Classnote-GPU-v0.1.0.zip` + `.sha256`（需联网拉取 cublas 553 MB + cudnn 698 MB wheel，未提交进 Git）。
-2. 把 zip 与 `.sha256` 作为 GitHub Release `v0.1.0` 附件上传（命名 `Classnote-GPU-v0.1.0.zip` / `Classnote-GPU-v0.1.0.zip.sha256`）——`gpu_addon.py` 默认从这个地址下载并读取 `.sha256` 校验值；如发布地址变化，用 `CLASSNOTE_GPU_ADDON_URL` / `CLASSNOTE_GPU_ADDON_SHA256` 覆盖。
-3. `packaging/windows-cpu/build.py` 的 webui 打包清单**需要补 `gpu_addon.py`**（本轮任务约束「不动 `packaging/windows-cpu/`」，未改；缺失时页面 GPU 运行包区块会提示模块不可用，CPU 功能不受影响）。
+1. ~~实跑 `build_addon.py` 产出 `Classnote-GPU-v0.1.0.zip` + `.sha256`~~ 已完成（2026-12-31）：`D:\Dev\codex\Workplace_1\classnote-portable-build\Classnote-GPU-v0.1.0.zip`，1,248,354,430 字节，SHA256 `4609b17778ad6ca58a1c23f636a4861cef557f145366fea98ade30fb736e280a`，manifest 14 条；wheel 缓存在 `D:\Dev\classnote-gpu-build-cache\wheels`（未进 Git）。
+2. 把 zip 与 `.sha256` 作为 GitHub Release `v0.1.0` 附件上传（命名 `Classnote-GPU-v0.1.0.zip` / `Classnote-GPU-v0.1.0.zip.sha256`）——`gpu_addon.py` 默认从这个地址下载并读取 `.sha256` 校验值；如发布地址变化，用 `CLASSNOTE_GPU_ADDON_URL` / `CLASSNOTE_GPU_ADDON_SHA256` 覆盖。**待用户确认后执行，本轮未上传。**
+3. ~~`packaging/windows-cpu/build.py` 的 webui 打包清单需要补 `gpu_addon.py`~~ 已完成（main `1ef0451`）；重打 CPU 便携包命令见 `packaging/windows-cpu/构建说明.md`：
+   `python packaging/windows-cpu/build.py --cache D:\Dev\classnote-portable-build-cache --output D:\Dev\codex\Workplace_1\classnote-portable-build\Classnote-CPU-v0.1.0-20261231`（需 Windows x64 + Python 3.14；输出目录必须不存在）。
 4. 实包后在 `第三方组件说明.md` 登记 NVIDIA cuDNN 9 / cuBLAS 12 版本、wheel 来源与 SHA256、EULA 文本位置。
-5. 有 N 卡实机执行 §7 的 G2 验收项并回填验收记录。
+5. 有 N 卡实机执行 §7 的 G2 验收项并回填验收记录（2026-12-31 已在 RTX 5060 Laptop 上完成 GPU 转写实跑与真实 zip 安装/卸载端到端校验）。
