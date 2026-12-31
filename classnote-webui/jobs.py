@@ -492,6 +492,49 @@ def _configured_whisper_device(root):
         return "cuda"
 
 
+# CUDA 专用精度：CPU 上 CTranslate2 会直接抛 ValueError，必须回退 int8
+_CUDA_ONLY_COMPUTE = frozenset(("float16", "int8_float16", "bfloat16"))
+
+
+def _configured_compute_type(root):
+    try:
+        defaults, _courses = _import_summarize(root).parse_courses_yaml(
+            os.path.join(root, "courses.yaml"))
+        return (defaults.get("compute_type") or "int8_float16").strip().lower()
+    except Exception:
+        return "int8_float16"
+
+
+def _effective_compute_type(root, device):
+    """按设备返回安全的 transcribe.py --compute 精度。"""
+    compute = _configured_compute_type(root)
+    if device == "cpu" and compute in _CUDA_ONLY_COMPUTE:
+        return "int8"
+    return compute
+
+
+def _device_unavailable_reason(device):
+    """返回设备不可用的中文原因；可用时返回空串。"""
+    if device != "cuda":
+        return ""
+    if os.environ.get("CLASSNOTE_CODE_ROOT"):
+        return "当前为 CPU 便携包，不含 CUDA/cuDNN 组件，无法使用 GPU 转写"
+    if not _gpu_info().get("available"):
+        return "未检测到可用 NVIDIA GPU，无法使用 CUDA 转写"
+    return ""
+
+
+def validate_device_choice(root, device):
+    """校验并规范化设备选择，返回 (device, compute_type)。"""
+    value = str(device or "").strip().lower()
+    if value not in ("cpu", "cuda"):
+        raise ValueError("转写设备只支持 cpu 或 cuda")
+    reason = _device_unavailable_reason(value)
+    if reason:
+        raise ValueError(reason)
+    return value, _effective_compute_type(root, value)
+
+
 def _model_path(root, model_id):
     value = str(model_id or _configured_whisper_model(root)).strip()
     if os.path.isabs(value):
@@ -625,6 +668,8 @@ def runtime_status(root):
         "defaultModel": default_model,
         "defaultModelDownloaded": default_downloaded,
         "configuredDevice": configured_device,
+        "computeType": _effective_compute_type(root, configured_device),
+        "gpuAvailable": bool(gpu.get("available")),
         "recommendedModel": recommended,
         "recommendationReason": reason,
         "systemMemoryBytes": ram,
@@ -1515,6 +1560,33 @@ def queue_depth():
 # 流水线执行
 # --------------------------------------------------------------------------
 
+def _transcribe_device_and_compute(root, record):
+    """返回 (device, compute, fallback_reason)；CUDA 不可用时自动回退 CPU int8。"""
+    device = record.get("_device") or _configured_whisper_device(root)
+    compute = record.get("_compute") or _effective_compute_type(root, device)
+    reason = _device_unavailable_reason(device)
+    if reason:
+        return "cpu", "int8", reason
+    if device == "cpu" and compute in _CUDA_ONLY_COMPUTE:
+        compute = "int8"
+    return device, compute, ""
+
+
+def _transcribe_command(record, python_exe, src_dir, work_audio, device, compute):
+    return [
+        python_exe,
+        os.path.join(src_dir, "transcribe.py"),
+        work_audio,
+        "--vad", "off",                                   # 课堂录音不做静音过滤
+        "--language", record.get("_language") or "zh",     # 中英混排的课必须 auto
+        "--model", record.get("_model") or _configured_whisper_model(record["_root"]),
+        "--device", device,
+        "--compute", compute,
+        "--out-dir", record["_transcriptDir"],
+        "--formats", "txt,srt,json",
+    ]
+
+
 def _run_job(record):
     """在后台线程里依次跑完五步。任何异常都由调用方 _worker 兜底转成 failed。"""
     job_id = record["id"]
@@ -1575,16 +1647,11 @@ def _run_job(record):
         # 用户提交了不存在的路径（或文件已被移走）：直接失败，不启动 GPU 子进程
         raise RuntimeError("音频文件不存在：%s" % work_audio)
 
-    transcribe_cmd = [
-        python_exe,
-        os.path.join(src_dir, "transcribe.py"),
-        work_audio,
-        "--vad", "off",                                   # 课堂录音不做静音过滤
-        "--language", record.get("_language") or "zh",     # 中英混排的课必须 auto
-        "--model", record.get("_model") or _configured_whisper_model(root),
-        "--out-dir", record["_transcriptDir"],
-        "--formats", "txt,srt,json",
-    ]
+    device, compute, fallback_reason = _transcribe_device_and_compute(root, record)
+    if fallback_reason:
+        _append_log(log_abs, "%s；自动回退 CPU int8 转写" % fallback_reason)
+    transcribe_cmd = _transcribe_command(
+        record, python_exe, src_dir, work_audio, device, compute)
     returncode = _run_command(record, transcribe_cmd, TRANSCRIBE_TIMEOUT_SEC, "转写")
     if returncode != 0:
         hint = _log_tail_hint(record["_logAbs"])
@@ -1766,7 +1833,7 @@ def _new_job_id_locked():
 # 公开接口
 # --------------------------------------------------------------------------
 
-def submit(root, audio_path, course_id, language=None, model=None):
+def submit(root, audio_path, course_id, language=None, model=None, device=None):
     """提交一个处理任务，立刻返回 job_id（字符串）。
 
     后台线程执行，不阻塞调用方。课程 id 找不到、language 非法时**同步**抛
@@ -1816,6 +1883,11 @@ def submit(root, audio_path, course_id, language=None, model=None):
     # 非法值在这里同步抛 ValueError，不让它跑到转写步骤才失败。
     actual_language = _normalize_language(language, course["language"])
     actual_model = _validate_task_model(root, model)
+    if device is not None and str(device).strip():
+        actual_device, actual_compute = validate_device_choice(root, device)
+    else:
+        actual_device = _configured_whisper_device(root)
+        actual_compute = _effective_compute_type(root, actual_device)
     _check_disk_space(root, audio_path)
     overridden = bool(isinstance(language, str) and language.strip())
     language_source = "本次提交覆盖" if overridden else "课程配置"
@@ -1871,6 +1943,8 @@ def submit(root, audio_path, course_id, language=None, model=None):
             # 本次实际使用的语言（网页覆盖 > 课程配置）；status() 里公开为 language
             "_language": actual_language,
             "_model": actual_model,
+            "_device": actual_device,
+            "_compute": actual_compute,
             "_languageSource": language_source,
             # probe 结果（status() 里公开为 audioInfo）；probe 跑之前是空值
             "_volumeDb": None,
@@ -1969,7 +2043,8 @@ def _summarize_standalone(record, transcript_path):
         fh.write(content.rstrip() + "\n")
 
 
-def submit_standalone(root, audio_path, language="auto", ai_summary=False, model=None):
+def submit_standalone(root, audio_path, language="auto", ai_summary=False,
+                      model=None, device=None):
     """创建独立录音任务，所有输入和产物归档到独立的 30 天任务目录。"""
     if not root or not os.path.isdir(root):
         raise ValueError("项目根目录不存在")
@@ -1979,6 +2054,11 @@ def submit_standalone(root, audio_path, language="auto", ai_summary=False, model
         raise ValueError("音频文件不存在")
     actual_language = _normalize_language(language, "auto")
     actual_model = _validate_task_model(root, model)
+    if device is not None and str(device).strip():
+        actual_device, actual_compute = validate_device_choice(root, device)
+    else:
+        actual_device = _configured_whisper_device(root)
+        actual_compute = _effective_compute_type(root, actual_device)
     _check_disk_space(root, source)
     init(root)
     with _LOCK:
@@ -2009,7 +2089,7 @@ def submit_standalone(root, audio_path, language="auto", ai_summary=False, model
         "error": "", "startedAt": "", "endedAt": "",
         "_root": root, "_audioPath": archived_audio, "_language": actual_language,
         "_languageSource": "本次提交", "_volumeDb": None, "_duration": "",
-        "_model": actual_model,
+        "_model": actual_model, "_device": actual_device, "_compute": actual_compute,
         "_sampleRate": "", "_normalized": False, "_partial": False,
         "_workAudioPath": archived_audio,
         "_workDir": os.path.join(task_dir, "normalized"),

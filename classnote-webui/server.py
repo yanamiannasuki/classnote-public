@@ -1094,6 +1094,59 @@ def _parse_courses(root):
     return _parse_courses_file(os.path.join(root, "courses.yaml"))
 
 
+def _replace_default_device(text, device):
+    """在 courses.yaml 文本中只改 defaults.device，保留注释和课程列表。"""
+    lines = text.splitlines(keepends=True)
+    for idx, line in enumerate(lines):
+        if not re.match(r"^defaults\s*:\s*(#.*)?$", line.rstrip("\r\n")):
+            continue
+        eol = "\r\n" if line.endswith("\r\n") else "\n"
+        for j in range(idx + 1, len(lines)):
+            cur = lines[j]
+            stripped = cur.strip()
+            if stripped and not cur.startswith((" ", "\t")):
+                break
+            m = re.match(r"^(\s*device\s*:\s*)([^\s#]+)(.*)$", cur.rstrip("\r\n"))
+            if m:
+                cur_eol = "\r\n" if cur.endswith("\r\n") else "\n"
+                lines[j] = m.group(1) + device + m.group(3) + cur_eol
+                return "".join(lines)
+        lines.insert(idx + 1, "  device: " + device + eol)
+        return "".join(lines)
+    prefix = "defaults:\n  device: " + device + "\n\n"
+    return prefix + text
+
+
+def set_default_device(root, device):
+    """校验并持久切换 courses.yaml 的 defaults.device，返回生效设备与精度。"""
+    device, compute = _jobs().validate_device_choice(root, device)
+    yaml_path = os.path.join(root, "courses.yaml")
+    with _COURSES_WRITE_LOCK:
+        if os.path.isfile(yaml_path):
+            with io.open(yaml_path, encoding="utf-8") as fh:
+                old_text = fh.read()
+        else:
+            old_text = ""
+        new_text = _replace_default_device(old_text, device)
+        if new_text != old_text:
+            old_defaults, old_courses = _parse_courses(root)
+            probe = os.path.join(root, ".courses-verify.tmp")
+            with io.open(probe, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(new_text)
+            try:
+                new_defaults, new_courses = _parse_courses_file(probe)
+            finally:
+                try:
+                    os.unlink(probe)
+                except OSError:
+                    pass
+            if (str(new_defaults.get("device") or "").strip().lower() != device
+                    or [c.get("id") for c in new_courses] != [c.get("id") for c in old_courses]):
+                raise ValueError("写入设备配置后校验失败，原 courses.yaml 未改动")
+            atomic_write_text(yaml_path, new_text)
+    return {"device": device, "computeType": compute}
+
+
 # ---------------------------------------------------------------------------
 # 路径安全：重解析点（符号链接 / NTFS Junction）+ 笔记名片段校验
 # ---------------------------------------------------------------------------
@@ -2228,7 +2281,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._error(preflight_error, 400)
                 try:
                     job_id = _jobs().submit(self.root, audio, course_id,
-                                            language=language, model=model)
+                                            language=language, model=model,
+                                            device=payload.get("device") or None)
+                except ValueError as exc:
+                    return self._error(str(exc), 400)
                 except _jobs().JobQueueFull as exc:
                     # 排队满了要明确告诉用户"没排上"，而不是假装成功
                     return self._error(str(exc), 429)
@@ -2259,7 +2315,8 @@ class Handler(BaseHTTPRequestHandler):
                         self.root, audio,
                         language=payload.get("language") or "auto",
                         ai_summary=ai_summary,
-                        model=payload.get("model") or None)
+                        model=payload.get("model") or None,
+                        device=payload.get("device") or None)
                 except _jobs().JobQueueFull as exc:
                     _remove_uploaded_temp(self.root, audio)
                     return self._error(str(exc), 429)
@@ -2273,6 +2330,12 @@ class Handler(BaseHTTPRequestHandler):
                     _remove_uploaded_temp(self.root, audio)
                     return self._error("无法保存独立任务文件：%s" % exc, 500)
                 return self._json({"id": job_id}, 202)
+
+            if path == "/api/settings/device":
+                try:
+                    return self._json(set_default_device(self.root, payload.get("device")))
+                except ValueError as exc:
+                    return self._error(str(exc), 400)
 
             if path == "/api/settings/api-key":
                 if HERE not in sys.path:
